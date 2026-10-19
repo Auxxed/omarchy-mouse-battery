@@ -23,6 +23,40 @@ Panel {
   readonly property var dpiOptions: hostWidget ? hostWidget.dpiOptions : []
   readonly property bool dpiBusy: hostWidget ? hostWidget.dpiBusy === true : false
   readonly property bool hostMode: hostWidget ? hostWidget.dpiOnboard === 0 : false
+  property bool showSettings: false
+
+  // Common sensor steps offered as DPI presets, plus whatever the settings
+  // already hold.
+  readonly property var presetChoices: [400, 800, 1000, 1200, 1600, 2000, 2400, 3200,
+    4000, 6400, 8000, 12800, 16000, 25600, 32000]
+  readonly property var presetOptions: {
+    var list = presetChoices.slice()
+    var current = hostWidget ? hostWidget.dpiPresets : []
+    for (var i = 0; i < current.length; i++)
+      if (list.indexOf(current[i]) < 0) list.push(current[i])
+    list.sort(function(a, b) { return a - b })
+    var opts = []
+    for (var j = 0; j < list.length; j++)
+      opts.push({ value: String(list[j]), label: list[j] + " DPI" })
+    return opts
+  }
+  readonly property var presetValues: {
+    var current = hostWidget ? hostWidget.dpiPresets : []
+    var out = []
+    for (var i = 0; i < current.length; i++) out.push(String(current[i]))
+    return out
+  }
+  readonly property var lowOptions: {
+    var list = [10, 15, 20, 25, 30]
+    var current = hostWidget ? hostWidget.lowPercent : 20
+    if (list.indexOf(current) < 0) list.push(current)
+    list.sort(function(a, b) { return a - b })
+    var opts = []
+    for (var i = 0; i < list.length; i++)
+      opts.push({ value: String(list[i]), label: list[i] + "%" })
+    return opts
+  }
+  readonly property bool popupOpen: dpiDropdown.popupOpen || lowDropdown.popupOpen || presetSelect.popupOpen
 
   function open() {
     if (!canOpen) return
@@ -35,6 +69,8 @@ Panel {
 
   function close() {
     dpiDropdown.close()
+    lowDropdown.close()
+    presetSelect.close()
     root.controller.hide()
   }
 
@@ -52,12 +88,12 @@ Panel {
     open: root.opened
     focusTarget: keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(280))
-    contentHeight: panel.fittedContentHeight(content.implicitHeight, Style.space(480))
+    contentHeight: panel.fittedContentHeight(content.implicitHeight, Style.space(720))
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: dpiDropdown.popupOpen
+      blocked: root.popupOpen
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onActivateRequested: if (dpiDropdown.enabled) dpiDropdown.open()
@@ -202,6 +238,67 @@ Panel {
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           wrapMode: Text.Wrap
+        }
+
+        PanelSeparator { width: parent.width; foreground: root.foreground }
+
+        Button {
+          width: parent.width
+          leftAlign: true
+          iconText: root.showSettings ? "\u{F0140}" : "\u{F0142}"
+          text: "Settings"
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          onClicked: root.showSettings = !root.showSettings
+        }
+
+        Column {
+          width: parent.width
+          visible: root.showSettings
+          spacing: Style.space(8)
+
+          Toggle {
+            width: parent.width
+            label: "Low battery alert"
+            description: "Once per discharge, off the charger"
+            checked: root.hostWidget ? root.hostWidget.notifyLow : true
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            onClicked: if (root.hostWidget) root.hostWidget.saveSettings({ notifyLow: !root.hostWidget.notifyLow })
+          }
+
+          Dropdown {
+            id: lowDropdown
+            width: parent.width
+            label: "Low battery at"
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            options: root.lowOptions
+            value: root.hostWidget ? String(root.hostWidget.lowPercent) : "20"
+            onChanged: function(v) { if (root.hostWidget) root.hostWidget.saveSettings({ lowPercent: Number(v) }) }
+          }
+
+          Toggle {
+            width: parent.width
+            label: "Charged alert"
+            description: "When a charging device reaches full"
+            checked: root.hostWidget ? root.hostWidget.notifyFull : true
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            onClicked: if (root.hostWidget) root.hostWidget.saveSettings({ notifyFull: !root.hostWidget.notifyFull })
+          }
+
+          MultiSelect {
+            id: presetSelect
+            width: parent.width
+            label: "DPI presets"
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+            options: root.presetOptions
+            values: root.presetValues
+            noSelectionText: "Current DPI only"
+            onChanged: function(values) { if (root.hostWidget) root.hostWidget.saveDpiPresets(values) }
+          }
         }
       }
     }

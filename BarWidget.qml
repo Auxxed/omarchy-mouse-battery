@@ -24,6 +24,7 @@ BarWidget {
     return n
   }
   readonly property bool notifyLow: setting("notifyLow", true) !== false
+  readonly property bool notifyFull: setting("notifyFull", true) !== false
   readonly property string pluginDir: {
     var url = String(Qt.resolvedUrl("."))
     if (url.indexOf("file://") === 0)
@@ -121,9 +122,14 @@ BarWidget {
   // "" while reading or with no receiver, "off" when the receiver has no
   // headset, "noaccess" when a headset node is not readable yet.
   property string headsetNote: ""
+  property bool headsetBatch: false
 
   property bool mouseWarned: false
   property bool headsetWarned: false
+  // Set while a device charges below full, so a device that was already full
+  // when the shell started does not announce itself.
+  property bool mouseFilling: false
+  property bool headsetFilling: false
 
   function plain(value, maxLen) {
     var text = String(value == null ? "" : value)
@@ -153,18 +159,26 @@ BarWidget {
     return out
   }
 
+  // Takes every headset field at once, so the low and full tracking never
+  // sees a half-applied reading (charging cleared before full is set).
+  function applyHeadset(pct, isCharging, isFull, isWired, misses, last, note) {
+    headsetBatch = true
+    headsetCharging = isCharging
+    headsetFull = isFull
+    headsetWired = isWired
+    headsetPercent = pct
+    headsetMisses = misses
+    headsetLast = last
+    headsetNote = note
+    headsetBatch = false
+    trackHeadset()
+  }
+
   function publishHeadset() {
     var items = siblings()
-    for (var i = 0; i < items.length; i++) {
-      var item = items[i]
-      item.headsetPercent = headsetPercent
-      item.headsetCharging = headsetCharging
-      item.headsetFull = headsetFull
-      item.headsetWired = headsetWired
-      item.headsetMisses = headsetMisses
-      item.headsetLast = headsetLast
-      item.headsetNote = headsetNote
-    }
+    for (var i = 0; i < items.length; i++)
+      items[i].applyHeadset(headsetPercent, headsetCharging, headsetFull, headsetWired,
+        headsetMisses, headsetLast, headsetNote)
   }
 
   function publishDpi() {
@@ -199,7 +213,12 @@ BarWidget {
     return "in use"
   }
 
-  readonly property bool headsetDone: headsetFull && headsetPercent >= 95
+  readonly property bool mouseDone: percent >= 0 && (
+    charge.state === UPowerDeviceState.FullyCharged || (charging && percent >= 100)
+  )
+  readonly property bool headsetDone: headsetPercent >= 0 && (
+    (headsetFull && headsetPercent >= 95) || (headsetCharging && headsetPercent >= 100)
+  )
   readonly property string headsetState: {
     if (headsetDone) return "full"
     if (headsetCharging) return "charging"
@@ -297,14 +316,51 @@ BarWidget {
     else headsetWarned = warned
   }
 
+  // One notification when a device that was charging reaches full. It
+  // re-arms once the device leaves the charger.
+  function trackFull(isMouse) {
+    var pct = isMouse ? percent : headsetPercent
+    if (pct < 0) return
+    var done = isMouse ? mouseDone : headsetDone
+    var onCharger = isMouse ? charging : (headsetCharging || headsetDone)
+    var filling = isMouse ? mouseFilling : headsetFilling
+    if (!onCharger) {
+      filling = false
+    } else if (!done) {
+      filling = true
+    } else if (filling) {
+      filling = false
+      if (notifyFull && isLeader())
+        sendNotice(isMouse, isMouse ? "Mouse charged" : "Headset charged", "Full. You can unplug it.")
+    }
+    if (isMouse) mouseFilling = filling
+    else headsetFilling = filling
+  }
+
   function sendLowNotice(isMouse, pct) {
+    sendNotice(isMouse, isMouse ? "Mouse battery low" : "Headset battery low",
+      "At " + Math.round(pct) + "%. Time to put it on the charger.")
+  }
+
+  function sendNotice(isMouse, headline, body) {
     Quickshell.execDetached([
       "/usr/bin/omarchy-notification-send",
       "-g", isMouse ? mouseGlyph : headsetGlyph,
       "-u", "normal",
-      isMouse ? "Mouse battery low" : "Headset battery low",
-      "At " + Math.round(pct) + "%. Time to put it on the charger."
+      headline,
+      body
     ])
+  }
+
+  function trackMouse() {
+    trackLow(true)
+    trackFull(true)
+  }
+
+  function trackHeadset() {
+    if (headsetBatch) return
+    trackLow(false)
+    trackFull(false)
   }
 
   onPercentChanged: {
@@ -312,12 +368,36 @@ BarWidget {
       mouseLast = percent
       mouseLastModel = String(charge.model || "Mouse")
     }
-    trackLow(true)
+    trackMouse()
   }
-  onChargingChanged: trackLow(true)
-  onHeadsetPercentChanged: trackLow(false)
-  onHeadsetChargingChanged: trackLow(false)
-  onHeadsetFullChanged: trackLow(false)
+  onChargingChanged: trackMouse()
+  onMouseDoneChanged: trackMouse()
+  onHeadsetPercentChanged: trackHeadset()
+  onHeadsetChargingChanged: trackHeadset()
+  onHeadsetDoneChanged: trackHeadset()
+
+  // Settings changed from the panel. The whole entry is written back, the
+  // same way auxxed.lights does it, so keys this widget does not know about
+  // survive.
+  function saveSettings(values) {
+    var entry = { id: moduleName }
+    var src = settings || {}
+    for (var key in src) if (key !== "id") entry[key] = src[key]
+    for (var name in values) entry[name] = values[name]
+    settings = entry
+    if (bar && bar.shell && typeof bar.shell.updateEntryInline === "function")
+      bar.shell.updateEntryInline(moduleName, entry)
+  }
+
+  function saveDpiPresets(values) {
+    var out = []
+    for (var i = 0; values && i < values.length && out.length < 24; i++) {
+      var n = Math.round(Number(values[i]))
+      if (isFinite(n) && n >= 50 && n <= 44000 && out.indexOf(n) < 0) out.push(n)
+    }
+    out.sort(function(a, b) { return a - b })
+    saveSettings({ dpiPresets: out })
+  }
   onLowPercentChanged: {
     trackLow(true)
     trackLow(false)
@@ -483,15 +563,15 @@ BarWidget {
     }
     onExited: function(exitCode) {
       if (exitCode === 0) return
-      root.headsetMisses += 1
-      if (root.headsetMisses >= 3) {
-        if (root.headsetPercent >= 0) root.headsetLast = root.headsetPercent
-        root.headsetPercent = -1
-        root.headsetCharging = false
-        root.headsetFull = false
-        root.headsetWired = false
+      var misses = root.headsetMisses + 1
+      var note = exitCode === 2 ? "noaccess" : (exitCode === 3 ? "off" : "")
+      if (misses >= 3) {
+        var last = root.headsetPercent >= 0 ? root.headsetPercent : root.headsetLast
+        root.applyHeadset(-1, false, false, false, misses, last, note)
+      } else {
+        root.applyHeadset(root.headsetPercent, root.headsetCharging, root.headsetFull,
+          root.headsetWired, misses, root.headsetLast, note)
       }
-      root.headsetNote = exitCode === 2 ? "noaccess" : (exitCode === 3 ? "off" : "")
       root.publishHeadset()
     }
     stdout: SplitParser {
@@ -508,13 +588,8 @@ BarWidget {
         if (!isFinite(pct)) return
         pct = Math.round(pct)
         if (pct < 0 || pct > 100) return
-        root.headsetCharging = data.charging === true
-        root.headsetFull = data.full === true
-        root.headsetWired = data.wired === true
-        root.headsetPercent = pct
-        root.headsetLast = pct
-        root.headsetMisses = 0
-        root.headsetNote = ""
+        root.applyHeadset(pct, data.charging === true, data.full === true,
+          data.wired === true, 0, pct, "")
         root.publishHeadset()
       }
     }

@@ -2,18 +2,25 @@
   "schemaVersion": 1,
   "id": "auxxed.mouse-battery",
   "name": "Mouse & headset battery",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "author": "Auxxed",
   "description": "Bar label for the wireless mouse and HS80 headset batteries, so it is obvious when to put them on the charger",
-  "kinds": ["bar-widget"],
+  "kinds": [
+    "bar-widget"
+  ],
   "entryPoints": {
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
     "displayName": "Mouse & headset battery",
-    "description": "Wireless mouse and HS80 headset charge, read through the HS80 receiver or its USB cable. The label turns urgent and a notification goes out at or below lowPercent (default 20; notifyLow: false silences it). Left-click opens per-device charge bars and a DPI picker for Logitech Lightspeed mice (dpiPresets setting overrides the list).",
+    "description": "Wireless mouse and HS80 headset charge, read through the HS80 receiver or its USB cable. The label turns urgent at or below lowPercent. Notifications go out when a device runs low or finishes charging. Left-click opens per-device charge bars, a DPI picker for Logitech Lightspeed mice, and a Settings section for the threshold, both alerts and the DPI presets (stored as lowPercent, notifyLow, notifyFull, dpiPresets).",
     "category": "System",
-    "aliases": ["mouse", "headset", "battery", "dpi"],
+    "aliases": [
+      "mouse",
+      "headset",
+      "battery",
+      "dpi"
+    ],
     "allowMultiple": false,
     "defaultSection": "right"
   }
