@@ -5,18 +5,22 @@ import Quickshell.Services.UPower
 import qs.Ui
 import "Logic.js" as Logic
 
-// Mice and headsets come from UPower. The Corsair HS80 never shows up there,
-// so a short reader talks to its vendor HID interface (receiver or USB
-// cable), and a second one reads and sets a Logitech mouse's DPI. One
-// instance, the first in moduleWidgets, runs both readers and copies results
-// to the others, so the bars on several monitors never poll or write the
-// same receiver at once. The decisions live in Logic.js, which has tests.
+// Three slots: mouse, headset and controller. Each takes the first source
+// in its priority order that has a reading:
+//   mouse       UPower
+//   headset     Corsair HS80 reader, HeadsetControl, UPower
+//   controller  Steam Controller reader, UPower
+// The readers are short helpers in bin/. One instance, the first in
+// moduleWidgets, runs them and copies results to the others, so the bars on
+// several monitors never poll or write the same receiver at once. The
+// decisions live in Logic.js, which has tests.
 BarWidget {
   id: root
   moduleName: "auxxed.mouse-battery"
 
   readonly property string mouseGlyph: "\u{F037D}"
   readonly property string headsetGlyph: "\u{F02CE}"
+  readonly property string controllerGlyph: "\u{F02B4}"
   readonly property string chargeGlyph: "\u{F0241}"
   readonly property int lowPercent: Logic.lowPercent(setting("lowPercent", Logic.LOW_DEFAULT))
   readonly property bool notifyLow: setting("notifyLow", true) !== false
@@ -31,6 +35,8 @@ BarWidget {
   }
   readonly property string helper: pluginDir + "/bin/hs80-battery.py"
   readonly property string dpiHelper: pluginDir + "/bin/logi-dpi.py"
+  readonly property string controllerHelper: pluginDir + "/bin/steam-controller-battery.py"
+  readonly property string headsetControlHelper: pluginDir + "/bin/headsetcontrol-battery.py"
   readonly property string setupScript: pluginDir + "/setup-battery.sh"
   readonly property bool canRunSetup: Logic.safeScriptPath(setupScript)
 
@@ -49,6 +55,13 @@ BarWidget {
   readonly property var dpiPresets: Logic.dpiPresets(setting("dpiPresets", Logic.PRESETS_DEFAULT))
   readonly property var dpiOptions: Logic.dpiOptions(dpiPresets, dpi, dpiMin, dpiMax)
 
+  // The readers' last answers, each assigned whole so nothing downstream
+  // ever sees a half-applied reading. state is "" while answering, then
+  // "off", "noaccess" or "none" (see Logic.readerState).
+  property var hs: ({ percent: -1, charging: false, full: false, wired: false, misses: 0, last: -1, state: "" })
+  property var hc: ({ percent: -1, charging: false, name: "", state: "" })
+  property var sc: ({ percent: -1, charging: false, full: false, misses: 0, last: -1, state: "" })
+
   function stateName(s) {
     if (s === UPowerDeviceState.Charging) return "charging"
     if (s === UPowerDeviceState.FullyCharged) return "full"
@@ -58,7 +71,14 @@ BarWidget {
     return "unknown"
   }
 
-  // Mice and headsets as plain objects for Logic.js. Reading each property
+  function kindOf(type) {
+    if (type === UPowerDeviceType.Mouse) return "mouse"
+    if (type === UPowerDeviceType.Headset || type === UPowerDeviceType.Headphones) return "headset"
+    if (type === UPowerDeviceType.GamingInput) return "controller"
+    return ""
+  }
+
+  // UPower devices as plain objects for Logic.js. Reading each property
   // here makes the binding follow UPower's change signals.
   readonly property var upDevices: {
     var list = UPower.devices && UPower.devices.values ? UPower.devices.values : []
@@ -66,8 +86,7 @@ BarWidget {
     for (var i = 0; i < list.length; i++) {
       var d = list[i]
       if (!d) continue
-      var kind = d.type === UPowerDeviceType.Mouse ? "mouse"
-        : (d.type === UPowerDeviceType.Headset || d.type === UPowerDeviceType.Headphones) ? "headset" : ""
+      var kind = kindOf(d.type)
       if (kind === "") continue
       out.push({
         kind: kind,
@@ -81,70 +100,112 @@ BarWidget {
     return out
   }
 
-  readonly property var mouse: Logic.lowest(upDevices, "mouse")
-  readonly property int percent: mouse ? mouse.percent : -1
-  readonly property bool charging: mouse ? Logic.onCharger(mouse.state) : false
-  readonly property bool mouseDone: mouse !== null && (mouse.state === "full" || (charging && percent >= 100))
-  readonly property string mouseName: (mouse && mouse.model) || "Mouse"
+  readonly property var upMouse: Logic.lowest(upDevices, "mouse")
+  readonly property var upHeadset: Logic.lowest(upDevices, "headset")
+  readonly property var upController: Logic.lowest(upDevices, "controller")
+
+  // Recent levels of UPower devices that report no state, for the
+  // estimated charging check.
+  property var history: ({ mouse: [], headset: [], controller: [] })
+  function remember(slot, d) {
+    var next = {}
+    for (var k in history) next[k] = history[k]
+    next[slot] = Logic.rememberReading(history[slot], d ? d.percent : -1, Date.now())
+    history = next
+  }
+  onUpMouseChanged: remember("mouse", upMouse)
+  onUpHeadsetChanged: remember("headset", upHeadset)
+  onUpControllerChanged: remember("controller", upController)
+
+  // A slot's view of one source: percent, charging (on a charger, full
+  // included), done (full), name, and an optional status note.
+  function fromUPower(d, slot, fallbackName) {
+    if (!d) return null
+    var estimated = d.state === "unknown" && Logic.risingCharge(history[slot], d.percent)
+    return {
+      percent: d.percent,
+      charging: Logic.onCharger(d.state) || estimated,
+      done: d.state === "full" || (Logic.onCharger(d.state) && d.percent >= 100),
+      name: d.model || fallbackName,
+      note: estimated ? "charging (estimated)" : (d.state === "pending" ? "waiting to charge" : ""),
+      empty: d.state === "empty"
+    }
+  }
+
+  readonly property var hsSource: hs.percent < 0 ? null : {
+    "percent": hs.percent,
+    "charging": hs.charging || (hs.full && hs.percent >= 95),
+    "done": (hs.full && hs.percent >= 95) || (hs.charging && hs.percent >= 100),
+    "name": hs.wired ? "HS80 (USB cable)" : "HS80",
+    "note": hs.wired ? "on cable" : "",
+    "empty": false
+  }
+  readonly property var hcSource: hc.percent < 0 ? null : {
+    "percent": hc.percent, "charging": hc.charging, "done": false, "name": hc.name, "note": "", "empty": false
+  }
+  readonly property var scSource: sc.percent < 0 ? null : {
+    "percent": sc.percent,
+    "charging": sc.charging,
+    "done": sc.full,
+    "name": "Steam Controller",
+    "note": "",
+    "empty": false
+  }
+
+  readonly property var mouseNow: fromUPower(upMouse, "mouse", "Mouse")
+  readonly property var headsetNow: Logic.firstLive([hsSource, hcSource, fromUPower(upHeadset, "headset", "Headset")])
+  readonly property var controllerNow: Logic.firstLive([scSource, fromUPower(upController, "controller", "Controller")])
+
+  readonly property var slots: [
+    { id: "mouse", glyph: mouseGlyph, label: "Mouse", now: mouseNow },
+    { id: "headset", glyph: headsetGlyph, label: "Headset", now: headsetNow },
+    { id: "controller", glyph: controllerGlyph, label: "Controller", now: controllerNow }
+  ]
+
+  function isLow(now) {
+    return !!now && now.percent <= lowPercent && !now.charging && !now.done
+  }
+
+  function statusOf(now) {
+    if (!now) return ""
+    if (now.done) return "full"
+    if (now.note === "charging (estimated)" || now.note === "waiting to charge") return now.note
+    if (now.charging) return "charging"
+    if (now.empty || now.percent <= lowPercent) return "charge it"
+    return now.note || "in use"
+  }
+
+  readonly property bool low: isLow(mouseNow) || isLow(headsetNow) || isLow(controllerNow)
+  readonly property bool needsAccess: hs.state === "noaccess" || dpiState === "noaccess"
 
   // UPower drops a switched-off mouse to an untyped device, so the last
   // reading is kept for the panel.
   property int mouseLast: -1
   property string mouseLastModel: ""
-
-  // The HS80 reader's last answer.
-  property int hsPercent: -1
-  property bool hsCharging: false
-  property bool hsFull: false
-  property bool hsWired: false
-  property int hsMisses: 0
-  property int hsLast: -1
-  // "" while reading or answering, "off" when the receiver has no headset,
-  // "noaccess" when a headset node is not readable yet, "none" with no
-  // HS80 at all.
-  property string hsState: ""
-  property bool hsBatch: false
-
-  // The headset shown on the bar: the HS80 while it answers, otherwise the
-  // UPower headset (Bluetooth and the like) with the least charge.
-  readonly property var upHeadset: Logic.lowest(upDevices, "headset")
-  readonly property bool hsLive: hsPercent >= 0
-  readonly property int headsetPercent: hsLive ? hsPercent : (upHeadset ? upHeadset.percent : -1)
-  readonly property bool headsetCharging: hsLive ? hsCharging
-    : (upHeadset ? (upHeadset.state === "charging" || upHeadset.state === "pending") : false)
-  readonly property bool headsetDone: hsLive
-    ? ((hsFull && hsPercent >= 95) || (hsCharging && hsPercent >= 100))
-    : (upHeadset !== null && upHeadset.state === "full")
-  readonly property string headsetName: hsLive
-    ? (hsWired ? "HS80 (USB cable)" : "HS80")
-    : ((upHeadset && upHeadset.model) || "Headset")
-  readonly property string headsetState: {
-    if (headsetDone) return "full"
-    if (headsetCharging) return "charging"
-    if (headsetPercent <= lowPercent) return "charge it"
-    if (hsLive && hsWired) return "on cable"
-    return "in use"
+  onMouseNowChanged: {
+    if (mouseNow) {
+      mouseLast = mouseNow.percent
+      mouseLastModel = mouseNow.name
+    }
+    track("mouse")
   }
-
-  property bool mouseWarned: false
-  property bool headsetWarned: false
-  property bool mouseFilling: false
-  property bool headsetFilling: false
-
-  readonly property bool mouseLow: percent >= 0 && percent <= lowPercent && !charging
-  readonly property bool headsetLow: headsetPercent >= 0 && headsetPercent <= lowPercent
-    && !headsetCharging && !headsetDone
-  readonly property bool low: mouseLow || headsetLow
-  readonly property bool needsAccess: hsState === "noaccess" || dpiState === "noaccess"
+  onHeadsetNowChanged: track("headset")
+  onControllerNowChanged: track("controller")
+  onLowPercentChanged: {
+    track("mouse")
+    track("headset")
+    track("controller")
+  }
 
   readonly property string label: {
     var parts = []
-    if (percent >= 0)
-      parts.push(Logic.chip(mouseGlyph, percent, charging, vertical, chargeGlyph))
-    if (headsetPercent >= 0)
-      parts.push(Logic.chip(headsetGlyph, headsetPercent, headsetCharging || headsetDone, vertical, chargeGlyph))
-    else if (hsState === "noaccess")
-      parts.push(headsetGlyph + (vertical ? "\n?" : " ?"))
+    for (var i = 0; i < slots.length; i++) {
+      var now = slots[i].now
+      if (now)
+        parts.push(Logic.chip(slots[i].glyph, now.percent, now.charging, vertical, chargeGlyph))
+      else if (slots[i].id === "headset" && hs.state === "noaccess")
+        parts.push(headsetGlyph + (vertical ? "\n?" : " ?"))
+    }
     return parts.join(vertical ? "\n" : "  ")
   }
 
@@ -153,13 +214,13 @@ BarWidget {
   readonly property bool idle: label === ""
 
   readonly property string tip: {
-    if (idle) return "Mouse and headset are off or asleep"
+    if (idle) return "Mouse, headset and controller are off or asleep"
     var lines = []
-    if (percent >= 0)
-      lines.push(mouseName + "  " + percent + "%  " + Logic.stateWord(mouse.state, percent, lowPercent))
-    if (headsetPercent >= 0)
-      lines.push(headsetName + "  " + headsetPercent + "%  " + headsetState)
-    else if (hsState === "noaccess")
+    for (var i = 0; i < slots.length; i++) {
+      var now = slots[i].now
+      if (now) lines.push(now.name + "  " + now.percent + "%  " + statusOf(now))
+    }
+    if (!headsetNow && hs.state === "noaccess")
       lines.push("HS80 plugged in but not readable. Open this to allow access.")
     return lines.join("\n")
   }
@@ -167,42 +228,72 @@ BarWidget {
   // One entry per device for the panel, live or last seen.
   readonly property var devices: {
     var out = []
-    if (percent >= 0) {
-      out.push({
-        glyph: mouseGlyph, name: mouseName, percent: percent,
-        status: Logic.stateWord(mouse.state, percent, lowPercent),
-        low: mouseLow, charging: charging
-      })
+    function row(glyph, now) {
+      return { glyph: glyph, name: now.name, percent: now.percent, status: statusOf(now), low: isLow(now), charging: now.charging || now.done }
+    }
+    function quiet(glyph, name, status) {
+      return { glyph: glyph, name: name, percent: -1, status: status, low: false, charging: false }
+    }
+    if (mouseNow) {
+      out.push(row(mouseGlyph, mouseNow))
     } else if (mouseLastModel !== "" || dpiState === "off") {
       // UPower lost it, or the Logitech receiver says it is paired but
       // not linked.
-      out.push({
-        glyph: mouseGlyph, name: mouseLastModel || "Mouse", percent: -1,
-        status: "Off or asleep" + (mouseLast >= 0 ? ", last seen at " + mouseLast + "%" : "")
-          + ". Move it to wake it.",
-        low: false, charging: false
-      })
+      out.push(quiet(mouseGlyph, mouseLastModel || "Mouse",
+        "Off or asleep" + (mouseLast >= 0 ? ", last seen at " + mouseLast + "%" : "") + ". Move it to wake it."))
     }
-    if (headsetPercent >= 0) {
-      out.push({
-        glyph: headsetGlyph, name: headsetName, percent: headsetPercent,
-        status: headsetState, low: headsetLow, charging: headsetCharging || headsetDone
-      })
-    } else if (hsState === "noaccess") {
-      out.push({
-        glyph: headsetGlyph, name: "HS80", percent: -1,
-        status: "Plugged in, but this account can't read it yet.",
-        low: false, charging: false
-      })
-    } else if (hsState === "off") {
-      out.push({
-        glyph: headsetGlyph, name: "HS80", percent: -1,
-        status: "Off or out of range" + (hsLast >= 0 ? ", last seen at " + hsLast + "%" : ""),
-        low: false, charging: false
-      })
+    if (headsetNow) {
+      out.push(row(headsetGlyph, headsetNow))
+    } else if (hs.state === "noaccess") {
+      out.push(quiet(headsetGlyph, "HS80", "Plugged in, but this account can't read it yet."))
+    } else if (hs.state === "off") {
+      out.push(quiet(headsetGlyph, "HS80", "Off or out of range" + (hs.last >= 0 ? ", last seen at " + hs.last + "%" : "")))
+    }
+    if (controllerNow) {
+      out.push(row(controllerGlyph, controllerNow))
+    } else if (sc.state === "off") {
+      out.push(quiet(controllerGlyph, "Steam Controller", "Off or asleep" + (sc.last >= 0 ? ", last seen at " + sc.last + "%" : "")))
     }
     return out
   }
+
+  // ------------------------------------------------------------------ alerts
+
+  // Low and charged alerts per slot, driven by the state machines in
+  // Logic.js. Only the leader sends them.
+  property var alertState: ({})
+
+  function track(slotId) {
+    var now = slotId === "mouse" ? mouseNow : (slotId === "headset" ? headsetNow : controllerNow)
+    var st = alertState[slotId] || { warned: false, filling: false }
+    var pct = now ? now.percent : -1
+    var onCharger = now ? (now.charging || now.done) : false
+    var low = Logic.trackLow(st.warned, pct, onCharger, lowPercent)
+    var full = Logic.trackFull(st.filling, pct, onCharger, now ? now.done : false)
+    var next = {}
+    for (var k in alertState) next[k] = alertState[k]
+    next[slotId] = { warned: low.warned, filling: full.filling }
+    alertState = next
+    if (!isLeader()) return
+    var title = slotId === "mouse" ? "Mouse" : (slotId === "headset" ? "Headset" : "Controller")
+    var glyph = slotId === "mouse" ? mouseGlyph : (slotId === "headset" ? headsetGlyph : controllerGlyph)
+    if (low.notify && notifyLow)
+      sendNotice(glyph, title + " battery low", "At " + pct + "%. Time to put it on the charger.")
+    if (full.notify && notifyFull)
+      sendNotice(glyph, title + " charged", "Full. You can unplug it.")
+  }
+
+  function sendNotice(glyph, headline, body) {
+    Quickshell.execDetached([
+      "/usr/bin/omarchy-notification-send",
+      "-g", glyph,
+      "-u", "normal",
+      headline,
+      body
+    ])
+  }
+
+  // -------------------------------------------------------------- leadership
 
   function leader() {
     var items = bar && typeof bar.moduleWidgets === "function"
@@ -225,25 +316,13 @@ BarWidget {
     return out
   }
 
-  // Takes every HS80 field at once, so the low and full tracking never sees
-  // a half-applied reading (charging cleared before full is set).
-  function applyHeadset(pct, isCharging, isFull, isWired, misses, last, state) {
-    hsBatch = true
-    hsCharging = isCharging
-    hsFull = isFull
-    hsWired = isWired
-    hsPercent = pct
-    hsMisses = misses
-    hsLast = last
-    hsState = state
-    hsBatch = false
-    trackHeadset()
-  }
-
-  function publishHeadset() {
+  function publish() {
     var items = siblings()
-    for (var i = 0; i < items.length; i++)
-      items[i].applyHeadset(hsPercent, hsCharging, hsFull, hsWired, hsMisses, hsLast, hsState)
+    for (var i = 0; i < items.length; i++) {
+      items[i].hs = hs
+      items[i].hc = hc
+      items[i].sc = sc
+    }
   }
 
   function publishDpi() {
@@ -265,59 +344,16 @@ BarWidget {
       lead.refreshHeadset()
       return
     }
-    if (proc.running) return
-    proc.running = true
+    if (!proc.running) proc.running = true
   }
 
-  function trackMouse() {
-    var low = Logic.trackLow(mouseWarned, percent, charging, lowPercent)
-    mouseWarned = low.warned
-    if (low.notify && notifyLow && isLeader())
-      sendNotice(true, "Mouse battery low", "At " + percent + "%. Time to put it on the charger.")
-    var full = Logic.trackFull(mouseFilling, percent, charging, mouseDone)
-    mouseFilling = full.filling
-    if (full.notify && notifyFull && isLeader())
-      sendNotice(true, "Mouse charged", "Full. You can unplug it.")
-  }
-
-  function trackHeadset() {
-    if (hsBatch) return
-    var onCharger = headsetCharging || headsetDone
-    var low = Logic.trackLow(headsetWarned, headsetPercent, onCharger, lowPercent)
-    headsetWarned = low.warned
-    if (low.notify && notifyLow && isLeader())
-      sendNotice(false, "Headset battery low", "At " + headsetPercent + "%. Time to put it on the charger.")
-    var full = Logic.trackFull(headsetFilling, headsetPercent, onCharger, headsetDone)
-    headsetFilling = full.filling
-    if (full.notify && notifyFull && isLeader())
-      sendNotice(false, "Headset charged", "Full. You can unplug it.")
-  }
-
-  function sendNotice(isMouse, headline, body) {
-    Quickshell.execDetached([
-      "/usr/bin/omarchy-notification-send",
-      "-g", isMouse ? mouseGlyph : headsetGlyph,
-      "-u", "normal",
-      headline,
-      body
-    ])
-  }
-
-  onPercentChanged: {
-    if (percent >= 0) {
-      mouseLast = percent
-      mouseLastModel = mouseName
+  function refreshController() {
+    var lead = leader()
+    if (lead !== root) {
+      lead.refreshController()
+      return
     }
-    trackMouse()
-  }
-  onChargingChanged: trackMouse()
-  onMouseDoneChanged: trackMouse()
-  onHeadsetPercentChanged: trackHeadset()
-  onHeadsetChargingChanged: trackHeadset()
-  onHeadsetDoneChanged: trackHeadset()
-  onLowPercentChanged: {
-    trackMouse()
-    trackHeadset()
+    if (!scProc.running) scProc.running = true
   }
 
   // Settings changed from the panel. The whole entry is written back, the
@@ -363,7 +399,7 @@ BarWidget {
         root.setupWatchRunning = false
         return
       }
-      if (root.hsState === "noaccess") root.refreshHeadset()
+      if (root.hs.state === "noaccess") root.refreshHeadset()
       if (root.dpiState === "noaccess") root.refreshDpi()
     }
   }
@@ -443,12 +479,17 @@ BarWidget {
       if (!root.isLeader()) return
       root.refreshHeadset()
       root.refreshDpi()
+      root.refreshController()
     })
   }
   Component.onDestruction: {
     if (proc.running) proc.signal(15)
+    if (hcProc.running) hcProc.signal(15)
+    if (scProc.running) scProc.signal(15)
     if (dpiProc.running) dpiProc.signal(15)
   }
+
+  // ------------------------------------------------------------------ readers
 
   Process {
     id: dpiProc
@@ -498,6 +539,8 @@ BarWidget {
     onTriggered: dpiProc.signal(15)
   }
 
+  // Corsair HS80. With no Corsair receiver or cable at all, HeadsetControl
+  // gets a turn, so the two never talk to the same device.
   Process {
     id: proc
     command: ["/usr/bin/python3", "-I", "-S", root.helper]
@@ -512,24 +555,29 @@ BarWidget {
     }
     onExited: function(exitCode) {
       if (exitCode === 0) return
-      var misses = root.hsMisses + 1
+      var misses = root.hs.misses + 1
       var state = Logic.readerState(exitCode)
-      if (misses >= 3) {
-        var last = root.hsPercent >= 0 ? root.hsPercent : root.hsLast
-        root.applyHeadset(-1, false, false, false, misses, last, state)
-      } else {
-        root.applyHeadset(root.hsPercent, root.hsCharging, root.hsFull,
-          root.hsWired, misses, root.hsLast, state)
+      // A reading survives two misses, so one dropped answer never blanks it.
+      root.hs = misses >= 3
+        ? { percent: -1, charging: false, full: false, wired: false, misses: misses,
+            last: root.hs.percent >= 0 ? root.hs.percent : root.hs.last, state: state }
+        : { percent: root.hs.percent, charging: root.hs.charging, full: root.hs.full, wired: root.hs.wired,
+            misses: misses, last: root.hs.last, state: state }
+      if (state === "none") {
+        if (!hcProc.running) hcProc.running = true
+      } else if (root.hc.percent >= 0) {
+        root.hc = { percent: -1, charging: false, name: "", state: "" }
       }
-      root.publishHeadset()
+      root.publish()
     }
     stdout: SplitParser {
       onRead: function(line) {
         var reading = Logic.parseHeadset(line)
         if (!reading) return
-        root.applyHeadset(reading.percent, reading.charging, reading.full,
-          reading.wired, 0, reading.percent, "")
-        root.publishHeadset()
+        root.hs = { percent: reading.percent, charging: reading.charging, full: reading.full,
+          wired: reading.wired, misses: 0, last: reading.percent, state: "" }
+        root.hc = { percent: -1, charging: false, name: "", state: "" }
+        root.publish()
       }
     }
   }
@@ -540,11 +588,72 @@ BarWidget {
     onTriggered: proc.signal(15)
   }
 
+  Process {
+    id: hcProc
+    command: ["/usr/bin/python3", "-I", "-S", root.headsetControlHelper]
+    clearEnvironment: true
+    environment: ({
+      "PATH": "/usr/bin",
+      "LANG": "C.UTF-8"
+    })
+    onExited: function(exitCode) {
+      if (exitCode === 0) return
+      root.hc = { percent: -1, charging: false, name: "", state: Logic.readerState(exitCode) }
+      root.publish()
+    }
+    stdout: SplitParser {
+      onRead: function(line) {
+        var reading = Logic.parseHeadsetControl(line)
+        if (!reading) return
+        root.hc = { percent: reading.percent, charging: reading.charging, name: reading.name, state: "" }
+        root.publish()
+      }
+    }
+  }
+
   Timer {
-    interval: Logic.headsetPollMs(root.hsMisses, root.hsState)
+    interval: Logic.headsetPollMs(root.hs.misses, root.hs.state)
     running: true
     repeat: true
     onTriggered: if (root.isLeader()) root.refreshHeadset()
+  }
+
+  // Steam Controller: a passive, read-only listen for its battery report.
+  Process {
+    id: scProc
+    command: ["/usr/bin/python3", "-I", "-S", root.controllerHelper]
+    clearEnvironment: true
+    environment: ({
+      "PATH": "/usr/bin",
+      "LANG": "C.UTF-8"
+    })
+    onExited: function(exitCode) {
+      if (exitCode === 0) return
+      var misses = root.sc.misses + 1
+      var state = Logic.readerState(exitCode)
+      root.sc = misses >= 3
+        ? { percent: -1, charging: false, full: false, misses: misses,
+            last: root.sc.percent >= 0 ? root.sc.percent : root.sc.last, state: state }
+        : { percent: root.sc.percent, charging: root.sc.charging, full: root.sc.full,
+            misses: misses, last: root.sc.last, state: state }
+      root.publish()
+    }
+    stdout: SplitParser {
+      onRead: function(line) {
+        var reading = Logic.parseController(line)
+        if (!reading) return
+        root.sc = { percent: reading.percent, charging: reading.charging, full: reading.full,
+          misses: 0, last: reading.percent, state: "" }
+        root.publish()
+      }
+    }
+  }
+
+  Timer {
+    interval: Logic.controllerPollMs(root.sc.misses, root.sc.state)
+    running: true
+    repeat: true
+    onTriggered: if (root.isLeader()) root.refreshController()
   }
 
   WidgetButton {

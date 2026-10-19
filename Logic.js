@@ -103,6 +103,54 @@ function parseHeadset(line) {
   return { percent: pct, charging: data.charging === true, full: data.full === true, wired: data.wired === true }
 }
 
+// One line from bin/steam-controller-battery.py.
+function parseController(line) {
+  var data = parseJsonLine(line)
+  if (!data || typeof data.percent !== "number" || !isFinite(data.percent)) return null
+  var pct = Math.round(data.percent)
+  if (pct < 0 || pct > 100) return null
+  return { percent: pct, charging: data.charging === true, full: data.full === true }
+}
+
+// One line from bin/headsetcontrol-battery.py.
+function parseHeadsetControl(line) {
+  var data = parseJsonLine(line)
+  if (!data || typeof data.percent !== "number" || !isFinite(data.percent)) return null
+  var pct = Math.round(data.percent)
+  if (pct < 0 || pct > 100) return null
+  return { percent: pct, charging: data.charging === true, name: plain(data.name, 48) || "Headset" }
+}
+
+// The first source in priority order that has a reading, or null. Each
+// source is {percent, charging, full, name, ...}; percent -1 means none.
+function firstLive(sources) {
+  for (var i = 0; i < sources.length; i++)
+    if (sources[i] && sources[i].percent >= 0) return sources[i]
+  return null
+}
+
+// A device that reports no state while its level climbs is on a charger
+// (a Logitech mouse on its cable reports "unknown"). history is the last
+// readings as {t, percent}; the rise has to be at least 2 points within
+// 20 minutes, so a reading that wobbles by one never counts.
+var ESTIMATE_WINDOW_MS = 20 * 60 * 1000
+
+function rememberReading(history, percent, nowMs) {
+  var out = []
+  for (var i = 0; history && i < history.length; i++)
+    if (nowMs - history[i].t <= ESTIMATE_WINDOW_MS) out.push(history[i])
+  if (percent >= 0 && (out.length === 0 || out[out.length - 1].percent !== percent))
+    out.push({ t: nowMs, percent: percent })
+  return out.slice(-12)
+}
+
+function risingCharge(history, percent) {
+  if (!history || percent < 0) return false
+  var lowest = 101
+  for (var i = 0; i < history.length; i++) lowest = Math.min(lowest, history[i].percent)
+  return lowest <= 100 && percent - lowest >= 2
+}
+
 // One line from bin/logi-dpi.py. onboard: 1 on the mouse's own profile,
 // 0 in host mode, -1 when unknown.
 function parseDpi(line) {
@@ -127,6 +175,14 @@ function readerState(exitCode) {
   if (exitCode === 2) return "noaccess"
   if (exitCode === 3) return "off"
   return "none"
+}
+
+// The controller reader listens up to 4 s for a report, so it runs once a
+// minute while the controller answers and every 2 minutes once it has been
+// off for three tries. With no puck or cable at all it is a sysfs scan.
+function controllerPollMs(misses, state) {
+  if (misses < 3) return 60000
+  return state === "none" ? 300000 : 120000
 }
 
 // 30 s while the headset answers. Every read of a receiver whose headset is

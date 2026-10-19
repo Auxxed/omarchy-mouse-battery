@@ -159,4 +159,43 @@ test("only plain absolute paths go to the terminal launcher", () => {
     assert.ok(!L.safeScriptPath(bad), String(bad))
 })
 
+test("controller and HeadsetControl lines are validated", () => {
+  assert.deepStrictEqual(L.parseController('{"percent":64,"charging":true,"full":false}'), { percent: 64, charging: true, full: false })
+  assert.strictEqual(L.parseController('{"percent":120}'), null)
+  assert.strictEqual(L.parseController('{"percent":"5"}'), null)
+  assert.deepStrictEqual(L.parseHeadsetControl('{"percent":40,"charging":false,"name":"Arctis <Nova>"}'),
+    { percent: 40, charging: false, name: "Arctis Nova" })
+  assert.strictEqual(L.parseHeadsetControl('{"percent":40,"name":""}').name, "Headset")
+  assert.strictEqual(L.parseHeadsetControl("[]"), null)
+})
+
+test("a slot takes the first source with a reading", () => {
+  assert.strictEqual(L.firstLive([null, { percent: -1 }, { percent: 30, name: "b" }, { percent: 90, name: "c" }]).name, "b")
+  assert.strictEqual(L.firstLive([null, { percent: -1 }]), null)
+  assert.strictEqual(L.firstLive([]), null)
+})
+
+test("charging is estimated from a level that climbs at least 2 points in 20 minutes", () => {
+  const t0 = 1_000_000_000
+  let h = []
+  h = L.rememberReading(h, 40, t0)
+  h = L.rememberReading(h, 40, t0 + 60e3) // unchanged: not stored twice
+  assert.strictEqual(h.length, 1)
+  h = L.rememberReading(h, 41, t0 + 5 * 60e3)
+  assert.ok(!L.risingCharge(h, 41)) // one point is a wobble
+  h = L.rememberReading(h, 42, t0 + 10 * 60e3)
+  assert.ok(L.risingCharge(h, 42))
+  h = L.rememberReading(h, 42, t0 + 31 * 60e3) // the early readings have aged out
+  assert.ok(!L.risingCharge(h, 42))
+  assert.ok(!L.risingCharge(h, -1))
+  assert.ok(!L.risingCharge(null, 50))
+  assert.ok(L.rememberReading(Array.from({ length: 40 }, (_, i) => ({ t: t0, percent: i })), 99, t0).length <= 12)
+})
+
+test("controller polling", () => {
+  assert.strictEqual(L.controllerPollMs(0, ""), 60000)
+  assert.strictEqual(L.controllerPollMs(3, "off"), 120000)
+  assert.strictEqual(L.controllerPollMs(3, "none"), 300000)
+})
+
 console.log(passed + " passed")

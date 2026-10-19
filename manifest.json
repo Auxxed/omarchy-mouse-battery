@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "auxxed.mouse-battery",
   "name": "Mouse & headset battery",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "author": "Auxxed",
-  "description": "Bar label for the wireless mouse and headset batteries, so it is obvious when to put them on the charger",
+  "description": "Bar label for the wireless mouse, headset and game controller batteries, so it is obvious when to put them on the charger",
   "kinds": [
     "bar-widget"
   ],
@@ -13,13 +13,15 @@
   },
   "barWidget": {
     "displayName": "Mouse & headset battery",
-    "description": "Wireless mouse and headset charge: any mouse or headset UPower reports, plus the Corsair HS80 read through its receiver or USB cable. The label turns urgent at or below lowPercent. Notifications go out when a device runs low or finishes charging. Left-click opens per-device charge bars, a DPI picker for Logitech Lightspeed mice, and a Settings section for the threshold, both alerts and the DPI presets (stored as lowPercent, notifyLow, notifyFull, dpiPresets).",
+    "description": "Wireless mouse, headset and controller charge: any mouse, headset or gamepad UPower reports, the Corsair HS80 through its receiver or cable, headsets HeadsetControl knows when it is installed, and the Steam Controller through its puck (read-only). The label turns urgent at or below lowPercent. Notifications go out when a device runs low or finishes charging. Left-click opens per-device charge bars, a DPI picker for Logitech Lightspeed mice, and a Settings section for the threshold, both alerts and the DPI presets (stored as lowPercent, notifyLow, notifyFull, dpiPresets).",
     "category": "System",
     "aliases": [
-      "mouse",
-      "headset",
       "battery",
-      "dpi"
+      "controller",
+      "dpi",
+      "gamepad",
+      "headset",
+      "mouse"
     ],
     "allowMultiple": false,
     "defaultSection": "right"

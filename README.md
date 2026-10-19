@@ -1,24 +1,36 @@
 # Mouse & headset battery
 
-An Omarchy bar widget that shows the charge of your wireless mouse and
-headset, so it is obvious when either needs the charger.
+An Omarchy bar widget that shows the charge of your wireless mouse, headset
+and game controller, so it is obvious when one needs the charger.
 
 ```
-󰍽 53%  󰋎 39%󰉁
+󰍽 53%  󰋎 39%󰉁  󰊴 80%
 ```
 
 - **Mice:** any mouse UPower reports (Logitech Lightspeed, Bluetooth, …).
   With several, the one with the least charge is shown.
 - **Headsets:** any headset or headphones UPower reports, such as Bluetooth
-  headsets.
+  headsets, and, when [HeadsetControl](https://github.com/Sapd/HeadsetControl)
+  is installed, the USB and 2.4 GHz headsets it knows (Logitech G,
+  SteelSeries Arctis, HyperX, Corsair...).
 - **Corsair HS80:** read directly over Corsair's Bragi HID protocol, because
   UPower never sees it: through the wireless receiver (`1b1c:0a6b`) or the
   headset's USB cable (`0a69` switched on, `0a6a` switched off and charging).
-  While it answers it takes the headset slot.
+  While it answers it takes the headset slot, and HeadsetControl is only
+  asked when no Corsair receiver is plugged in, so the two never talk to the
+  same device.
+- **Controllers:** the 2026 Steam Controller, through its puck or cable,
+  plus any gamepad UPower reports (DualSense, Xbox over Bluetooth...). The
+  Steam Controller reader only listens for the battery report the
+  controller broadcasts on its own; it never writes to it, so Steam is
+  unaffected.
 - **DPI picker:** for Logitech mice with adjustable DPI (HID++ `0x2201` /
   `0x2202`) behind a Lightspeed receiver, plus a button that hands control
   back to the mouse's own onboard profile. With any other mouse the picker
   stays hidden.
+
+A device that reports no charge state while its level climbs (a Logitech
+mouse on its cable says "unknown") shows as *charging (estimated)*.
 
 The label turns urgent at or below the low threshold. When nothing is
 reporting (mouse asleep, headset off) the widget stays on the bar as a
@@ -67,7 +79,10 @@ Settings are stored on the bar entry as `lowPercent` (1–99, default 20),
 On a multi-monitor bar only the first widget instance runs the readers and
 copies results to the others. UPower devices cost nothing. The HS80 is read
 every 30 s while it answers; once it has been off for three reads that
-drops to every 2 minutes, and opening the panel reads at once.
+drops to every 2 minutes. The Steam Controller reader listens for up to 4 s
+once a minute, every 2 minutes once the controller has been off a while,
+and every 5 with no puck at all. Opening the panel reads everything at
+once.
 
 The readers are argv-only, stdlib-only Python run with `-I -S` and an empty
 environment. They never probe empty receiver slots: on a Lightspeed
@@ -76,7 +91,7 @@ receiver that makes the kernel re-enumerate every paired device.
 ## Development
 
 ```
-python3 -I tests/test_readers.py    # both readers against fake HID devices
+python3 -I tests/test_readers.py    # every reader against fake devices
 python3 -I tests/test_hardening.py  # plain-text QML, argv-only processes
 node tests/test_logic.js            # the widget's decisions (Logic.js)
 ```

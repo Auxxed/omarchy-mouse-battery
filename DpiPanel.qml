@@ -72,6 +72,7 @@ Panel {
     if (hostWidget) {
       hostWidget.refreshDpi()
       hostWidget.refreshHeadset()
+      hostWidget.refreshController()
     }
     root.controller.show()
   }
@@ -114,7 +115,7 @@ Panel {
 
         PanelSectionHeader {
           width: parent.width
-          text: "Mouse & headset"
+          text: "Mouse, headset & controller"
           foreground: root.foreground
           fontFamily: root.fontFamily
         }
@@ -123,7 +124,7 @@ Panel {
           width: parent.width
           visible: root.devices.length === 0
           textFormat: Text.PlainText
-          text: "Nothing is reporting. Move the mouse or switch the headset on, and it shows up here."
+          text: "Nothing is reporting. Move the mouse or switch the headset or controller on, and it shows up here."
           color: root.dimmed
           font.family: root.fontFamily
           font.pixelSize: Style.font.body

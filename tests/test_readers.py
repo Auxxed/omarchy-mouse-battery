@@ -17,6 +17,7 @@ import pathlib
 import socket
 import tempfile
 import threading
+import time
 import unittest
 
 BIN = pathlib.Path(__file__).resolve().parents[1] / "bin"
@@ -31,6 +32,8 @@ def load(name, filename):
 
 hs80 = load("hs80", "hs80-battery.py")
 logi = load("logi", "logi-dpi.py")
+steam = load("steam", "steam-controller-battery.py")
+hsc = load("hsc", "headsetcontrol-battery.py")
 
 
 class FakeDevice:
@@ -433,6 +436,149 @@ class LogiTests(unittest.TestCase):
             finally:
                 logi.open_receiver = old
             self.assertEqual(opened, [], argv)
+
+
+# --- Steam Controller ---------------------------------------------------------
+
+
+def battery_report(state, percent):
+    return bytes([0x43, state, percent]) + bytes(12)
+
+
+class SteamControllerTests(unittest.TestCase):
+    def test_report_layout(self):
+        self.assertEqual(steam.parse(battery_report(1, 64)), (64, False, False))
+        self.assertEqual(steam.parse(battery_report(2, 30)), (30, True, False))
+        self.assertEqual(steam.parse(battery_report(3, 30)), (30, True, False))
+        self.assertEqual(steam.parse(battery_report(4, 100)), (100, True, True))
+        self.assertIsNone(steam.parse(battery_report(9, 50)))
+        self.assertIsNone(steam.parse(battery_report(1, 101)))
+        self.assertIsNone(steam.parse(bytes([0x42, 1, 50]) + bytes(12)))
+        self.assertIsNone(steam.parse(bytes([0x43, 1, 50])))
+
+    def test_listen_skips_other_reports(self):
+        host, dev = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            host.setblocking(False)
+            dev.send(bytes([0x01]) + bytes(63))
+            dev.send(battery_report(1, 77))
+            self.assertEqual(steam.listen([host.fileno()], 1.0), (77, False, False))
+            self.assertIsNone(steam.listen([host.fileno()], 0.2))
+        finally:
+            host.close()
+            dev.close()
+
+    def fake_puck(self, root, devdir, readable=True):
+        make_sysfs(root, {"hidraw13": (hid_uevent(0x28DE, 0x1304), b"", {})})
+        fifo = os.path.join(devdir, "hidraw13")
+        os.mkfifo(fifo)
+        if not readable:
+            os.chmod(fifo, 0)
+        return fifo
+
+    def run_main(self, root, devdir):
+        old = steam.HIDRAW_ROOT, steam.DEV_DIR, steam.identity_matches, steam.LISTEN_SECONDS
+        steam.HIDRAW_ROOT, steam.DEV_DIR = root, devdir
+        steam.identity_matches = lambda fd: True
+        steam.LISTEN_SECONDS = 0.5
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = steam.main(["steam-controller-battery.py"])
+        finally:
+            steam.HIDRAW_ROOT, steam.DEV_DIR, steam.identity_matches, steam.LISTEN_SECONDS = old
+        return code, out.getvalue()
+
+    def test_main_reads_a_report_and_never_writes(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as devdir:
+            fifo = self.fake_puck(root, devdir)
+            opened = []
+            real_open = os.open
+
+            def spy(path, flags, *a, **kw):
+                opened.append(flags)
+                return real_open(path, flags, *a, **kw)
+
+            def writer():
+                fd = real_open(fifo, os.O_WRONLY)
+                os.write(fd, battery_report(2, 55))
+                time.sleep(0.3)
+                os.close(fd)
+
+            t = threading.Thread(target=writer)
+            t.start()
+            os.open = spy
+            try:
+                code, out = self.run_main(root, devdir)
+            finally:
+                os.open = real_open
+            t.join()
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out), {"percent": 55, "charging": True, "full": False})
+            self.assertTrue(opened and all(f & os.O_ACCMODE == os.O_RDONLY for f in opened))
+
+    def test_main_exit_codes(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as devdir:
+            self.assertEqual(self.run_main(root, devdir)[0], 1)  # no puck
+            self.fake_puck(root, devdir)
+            self.assertEqual(self.run_main(root, devdir)[0], 3)  # puck, silent controller
+        if os.geteuid() != 0:
+            with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as devdir:
+                self.fake_puck(root, devdir, readable=False)
+                self.assertEqual(self.run_main(root, devdir)[0], 2)
+
+
+# --- HeadsetControl --------------------------------------------------------
+
+
+class HeadsetControlTests(unittest.TestCase):
+    def test_pick(self):
+        payload = {"devices": [
+            {"device": "Dongle", "battery": {"status": "BATTERY_UNAVAILABLE", "level": -1}},
+            {"product": "Arctis Nova 7\u202e", "battery": {"status": "BATTERY_CHARGING", "level": 61}},
+        ]}
+        self.assertEqual(hsc.pick(payload), (61, True, "Arctis Nova 7"))
+        self.assertEqual(hsc.pick({"devices": [{"battery": {"status": "BATTERY_UNAVAILABLE", "level": -1}}]}), "")
+        self.assertIsNone(hsc.pick({"devices": []}))
+        self.assertIsNone(hsc.pick({"devices": [{"device": "no battery cap"}]}))
+        self.assertIsNone(hsc.pick([]))
+        self.assertEqual(hsc.pick({"devices": [{"battery": {"status": "BATTERY_AVAILABLE", "level": True}}]}), "")
+        self.assertEqual(hsc.pick({"devices": [{"battery": {"status": "BATTERY_AVAILABLE", "level": 150}}]}), "")
+
+    def run_fake(self, script):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "headsetcontrol")
+            with open(fake, "w") as f:
+                f.write("#!/usr/bin/python3\nimport sys, time\n" + script + "\n")
+            os.chmod(fake, 0o755)
+            old = hsc.HEADSETCONTROL, hsc.TIMEOUT
+            hsc.HEADSETCONTROL, hsc.TIMEOUT = fake, 1.0
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out):
+                    code = hsc.main(["headsetcontrol-battery.py"])
+            finally:
+                hsc.HEADSETCONTROL, hsc.TIMEOUT = old
+            return code, out.getvalue()
+
+    def test_main(self):
+        good = json.dumps({"devices": [{"product": "G533", "battery": {"status": "BATTERY_AVAILABLE", "level": 42}}]})
+        code, out = self.run_fake("print(" + repr(good) + ")")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), {"percent": 42, "charging": False, "name": "G533"})
+        self.assertEqual(self.run_fake("time.sleep(30)")[0], 1)  # killed at the time limit
+        self.assertEqual(self.run_fake("sys.stdout.write('x' * 200000)")[0], 1)  # over the cap
+        self.assertEqual(self.run_fake("print('not json')")[0], 1)
+        off = json.dumps({"devices": [{"battery": {"status": "BATTERY_UNAVAILABLE", "level": -1}}]})
+        self.assertEqual(self.run_fake("print(" + repr(off) + ")")[0], 3)
+
+    def test_missing_tool(self):
+        old = hsc.HEADSETCONTROL
+        hsc.HEADSETCONTROL = "/nonexistent/headsetcontrol"
+        try:
+            self.assertEqual(hsc.main(["x"]), 1)
+        finally:
+            hsc.HEADSETCONTROL = old
 
 
 if __name__ == "__main__":
