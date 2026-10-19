@@ -149,6 +149,10 @@ def children_of(bitmap_value):
     return found
 
 
+class HeadsetOff(Exception):
+    """The receiver answered in Bragi and lists no connected headset."""
+
+
 def read_bragi(fd, wired, probe):
     if wired:
         # On the cable the headset answers as the root device itself.
@@ -157,6 +161,10 @@ def read_bragi(fd, wired, probe):
         bitmap = get_prop(fd, 0, PROP_BITMAP, 0.4)
         if probe:
             print("bitmap", "none" if bitmap is None else bitmap[:4].hex())
+        if bitmap and not bitmap[0] & 0xFE:
+            # The receiver answered and lists no headset: it is off or out of
+            # range. Nothing else is written to the receiver this run.
+            raise HeadsetOff()
         children = children_of(bitmap)
     for child in children:
         level = get_prop(fd, child, PROP_LEVEL, 0.4)
@@ -219,7 +227,10 @@ def read_node(path, pid, probe):
         if probe:
             print("node", path, f"{pid:04x}", "cable" if wired else "receiver")
         drain(fd)
-        reading = read_bragi(fd, wired, probe)
+        try:
+            reading = read_bragi(fd, wired, probe)
+        except HeadsetOff:
+            return None
         if reading is None and not wired:
             reading = read_legacy(fd, probe)
         return reading

@@ -86,7 +86,8 @@ BarWidget {
       var state = device.state
       var model = device.model
       if (!present || !ready || !isFinite(raw) || raw < 0) continue
-      var pct = raw <= 1 ? Math.round(raw * 100) : Math.round(raw)
+      // UPower reports 0-100 for every device type, so 1 means 1%.
+      var pct = Math.round(raw)
       if (pct < 0 || pct > 100 || pct >= bestPct) continue
       found = true
       bestPct = pct
@@ -251,7 +252,12 @@ BarWidget {
 
   readonly property string mouseName: plain(charge.model, 48) || "Mouse"
 
+  // Nothing is reporting: the widget stays on the bar as a dimmed glyph, so
+  // the panel (last readings, DPI, settings) is still one click away.
+  readonly property bool idle: label === ""
+
   readonly property string tip: {
+    if (idle) return "Mouse and headset are off or asleep"
     var lines = []
     if (percent >= 0)
       lines.push(mouseName + "  " + percent + "%  " + stateWord(charge.state, percent, charging))
@@ -403,7 +409,6 @@ BarWidget {
     trackLow(false)
   }
 
-  visible: label !== ""
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
@@ -601,8 +606,16 @@ BarWidget {
     onTriggered: proc.signal(15)
   }
 
+  // 30 s while the headset answers. Once it has been off for a few reads
+  // the reader backs off, since every read writes to the receiver; opening
+  // the panel still reads at once.
+  readonly property int headsetPollMs: {
+    if (headsetMisses < 3) return 30000
+    return headsetNote === "off" ? 120000 : 300000
+  }
+
   Timer {
-    interval: 30000
+    interval: root.headsetPollMs
     running: true
     repeat: true
     onTriggered: if (root.isLeader()) root.refreshHeadset()
@@ -612,9 +625,10 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.label
+    text: root.idle ? root.mouseGlyph : root.label
     tooltipText: root.tip
-    active: root.low || root.opened
+    dimmed: root.idle
+    active: root.low
     onPressed: function(b) {
       if (b === Qt.LeftButton) root.togglePanel()
     }
