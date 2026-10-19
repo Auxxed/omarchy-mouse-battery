@@ -1,0 +1,439 @@
+#!/usr/bin/python3 -I
+"""Tests for bin/hs80-battery.py and bin/logi-dpi.py.
+
+Fake devices answer over a SOCK_SEQPACKET socket pair, which keeps report
+boundaries the way a hidraw node does, and a fake sysfs tree stands in for
+/sys/class/hidraw. Nothing here opens a real device.
+
+    python3 -I tests/test_readers.py
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import socket
+import tempfile
+import threading
+import unittest
+
+BIN = pathlib.Path(__file__).resolve().parents[1] / "bin"
+
+
+def load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, BIN / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+hs80 = load("hs80", "hs80-battery.py")
+logi = load("logi", "logi-dpi.py")
+
+
+class FakeDevice:
+    """One end of a socket pair, answered by `respond` on a thread."""
+
+    def __init__(self, respond):
+        self.host, self.dev = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.respond = respond
+        self.writes = []
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    @property
+    def fd(self):
+        return self.host.fileno()
+
+    def serve(self):
+        while True:
+            try:
+                packet = self.dev.recv(256)
+            except OSError:
+                return
+            if not packet:
+                return
+            self.writes.append(bytes(packet))
+            for reply in self.respond(bytes(packet)) or []:
+                self.dev.send(bytes(reply))
+
+    def close(self):
+        for sock in (self.host, self.dev):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def make_sysfs(root, nodes):
+    """nodes: {"hidrawN": (uevent text, descriptor bytes, {child: uevent})}."""
+    for name, (uevent, descriptor, children) in nodes.items():
+        device = os.path.join(root, name, "device")
+        os.makedirs(device)
+        with open(os.path.join(device, "uevent"), "w") as f:
+            f.write(uevent)
+        with open(os.path.join(device, "report_descriptor"), "wb") as f:
+            f.write(descriptor)
+        for child, child_uevent in (children or {}).items():
+            os.makedirs(os.path.join(device, child))
+            with open(os.path.join(device, child, "uevent"), "w") as f:
+                f.write(child_uevent)
+
+
+def hid_uevent(vid, pid, name="x"):
+    return f"DRIVER=hid-generic\nHID_ID=0003:0000{vid:04X}:0000{pid:04X}\nHID_NAME={name}\n"
+
+
+# --- HS80 -----------------------------------------------------------------
+
+
+def bragi(props, notify_first=False):
+    """A Bragi device answering GET for (child, prop) -> value bytes."""
+
+    def respond(packet):
+        out = []
+        if notify_first:
+            out.append(bytes([0x03, 0x08, 0x01, 0x0F, 0x00, 0x99, 0x99]) + bytes(57))
+        child = packet[1] & 0x07
+        if packet[2] == 0x02:
+            value = props.get((child, packet[3]))
+            if value is None:
+                out.append(bytes([0x01, packet[1], 0x02, 0x05]) + bytes(60))
+            else:
+                out.append(bytes([0x01, packet[1], 0x02, 0x00]) + value + bytes(60 - len(value)))
+        return out
+
+    return respond
+
+
+def tenths(pct10):
+    return bytes([pct10 & 0xFF, pct10 >> 8])
+
+
+class Hs80Tests(unittest.TestCase):
+    def setUp(self):
+        self.devices = []
+
+    def tearDown(self):
+        for d in self.devices:
+            d.close()
+
+    def device(self, respond):
+        d = FakeDevice(respond)
+        self.devices.append(d)
+        return d
+
+    def test_level_is_tenths_of_a_percent(self):
+        self.assertEqual(hs80.percent_of(tenths(390)), 39)
+        self.assertEqual(hs80.percent_of(tenths(1000)), 100)
+        self.assertEqual(hs80.percent_of(tenths(9)), 1)
+        self.assertEqual(hs80.percent_of(tenths(0)), 0)
+
+    def test_impossible_levels_are_rejected(self):
+        self.assertIsNone(hs80.percent_of(tenths(1001)))
+        self.assertIsNone(hs80.percent_of(b"\x05"))
+        self.assertIsNone(hs80.percent_of(None))
+
+    def test_children_come_from_the_bitmap(self):
+        self.assertEqual(hs80.children_of(b"\x02"), [1])
+        self.assertEqual(hs80.children_of(b"\x06"), [1, 2])
+        self.assertEqual(hs80.children_of(None), [1, 0])
+
+    def test_cable_reads_the_root_device(self):
+        d = self.device(bragi({(0, 0x0F): tenths(555), (0, 0x10): b"\x01"}))
+        self.assertEqual(hs80.read_bragi(d.fd, True, False), (56, True, False))
+
+    def test_receiver_reads_the_listed_headset(self):
+        d = self.device(bragi({(0, 0x36): b"\x02", (1, 0x0F): tenths(1000), (1, 0x10): b"\x02"}))
+        self.assertEqual(hs80.read_bragi(d.fd, False, False), (100, False, True))
+
+    def test_headset_off_is_one_write(self):
+        d = self.device(bragi({(0, 0x36): b"\x00"}))
+        with self.assertRaises(hs80.HeadsetOff):
+            hs80.read_bragi(d.fd, False, False)
+        self.assertEqual(len(d.writes), 1)
+
+    def test_no_bitmap_tries_child_one_then_the_root(self):
+        d = self.device(bragi({(0, 0x0F): tenths(420), (0, 0x10): b"\x00"}))
+        self.assertEqual(hs80.read_bragi(d.fd, False, False), (42, False, False))
+        asked = [(w[1] & 0x07, w[3]) for w in d.writes]
+        self.assertEqual(asked[0], (0, 0x36))
+        self.assertIn((1, 0x0F), asked)
+
+    def test_notifications_between_answers_are_skipped(self):
+        d = self.device(bragi({(0, 0x0F): tenths(700), (0, 0x10): b"\x00"}, notify_first=True))
+        self.assertEqual(hs80.read_bragi(d.fd, True, False), (70, False, False))
+
+    def test_a_silent_device_gives_no_reading(self):
+        d = self.device(lambda packet: [])
+        self.assertIsNone(hs80.get_prop(d.fd, 0, 0x0F, 0.05))
+
+    def test_legacy_status_events(self):
+        def respond(packet):
+            if packet[2] != 0x09:
+                return []
+            return [bytes([0x01, 0x08, 0x01, 0x0F, 0x00]) + tenths(250),
+                    bytes([0x01, 0x08, 0x01, 0x10, 0x00, 0x01])]
+
+        d = self.device(respond)
+        self.assertEqual(hs80.read_legacy(d.fd, False), (25, True, False))
+
+    def test_candidates_put_the_cable_first_and_skip_other_interfaces(self):
+        with tempfile.TemporaryDirectory() as root:
+            make_sysfs(root, {
+                "hidraw1": (hid_uevent(0x1B1C, 0x0A6B), b"\x06\x42\xff\x09", {}),
+                "hidraw2": (hid_uevent(0x1B1C, 0x0A69), b"\x06\x42\xff\x09", {}),
+                "hidraw3": (hid_uevent(0x1B1C, 0x0A6B), b"\x05\x0c\x09\x01", {}),
+                "hidraw4": (hid_uevent(0x046D, 0xC54D), b"\x06\x42\xff\x09", {}),
+            })
+            old = hs80.HIDRAW_ROOT
+            hs80.HIDRAW_ROOT = root
+            try:
+                found = list(hs80.candidates())
+            finally:
+                hs80.HIDRAW_ROOT = old
+        self.assertEqual(found, [("/dev/hidraw2", 0x0A69), ("/dev/hidraw1", 0x0A6B)])
+
+    def run_main(self, nodes, outcomes):
+        """outcomes: path -> reading tuple, None, or an OSError to raise."""
+        old_candidates, old_read = hs80.candidates, hs80.read_node
+
+        def read_node(path, pid, probe):
+            outcome = outcomes[path]
+            if isinstance(outcome, OSError):
+                raise outcome
+            return outcome
+
+        hs80.candidates = lambda: iter(nodes)
+        hs80.read_node = read_node
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = hs80.main(["hs80-battery.py"])
+        finally:
+            hs80.candidates, hs80.read_node = old_candidates, old_read
+        return code, out.getvalue()
+
+    def test_main_prints_one_json_reading(self):
+        code, out = self.run_main([("/dev/a", 0x0A69)], {"/dev/a": (80, False, False)})
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), {"percent": 80, "charging": False, "full": False, "wired": True})
+
+    def test_main_exit_codes(self):
+        self.assertEqual(self.run_main([], {})[0], 1)
+        self.assertEqual(self.run_main([("/dev/a", 0x0A6B)], {"/dev/a": None})[0], 3)
+        self.assertEqual(self.run_main([("/dev/a", 0x0A6B)], {"/dev/a": PermissionError(13, "denied")})[0], 2)
+
+    def test_a_readable_node_wins_over_a_denied_one(self):
+        code, out = self.run_main(
+            [("/dev/a", 0x0A69), ("/dev/b", 0x0A6B)],
+            {"/dev/a": PermissionError(13, "denied"), "/dev/b": (33, False, False)},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["wired"], False)
+
+
+# --- Logitech -------------------------------------------------------------
+
+
+class FakeLogi:
+    """A Lightspeed receiver with one HID++ 2.0 mouse in `slot`."""
+
+    def __init__(self, slot=1, extended=True, onboard=True, offline=False, stale_first=False):
+        self.slot = slot
+        self.extended = extended
+        self.mode = 1 if onboard else 2
+        self.offline = offline
+        self.stale_first = stale_first
+        self.dpi = 800
+        # Index 0 is the root feature. PRO X 2 has 0x2202 at 9, 0x8100 at 0x0D.
+        self.features = {0x2202 if extended else 0x2201: 9, 0x8100: 0x0D}
+        # 100..1000 by 10, then 1000..44000 by 50; 14 bytes, so it straddles
+        # the 13-byte pages of getDpiRanges.
+        words = [100, 0xE000 | 10, 1000, 0xE000 | 50, 44000, 0]
+        self.ranges = b"".join(w.to_bytes(2, "big") for w in words)
+        self.rejected_onboard_write = False
+
+    def reply(self, packet, payload):
+        return bytes([0x11, packet[1], packet[2], packet[3]]) + bytes(payload) + bytes(16 - len(payload))
+
+    def error(self, packet, code=0x02):
+        return bytes([0x11, packet[1], 0xFF, packet[2], packet[3], code]) + bytes(14)
+
+    def __call__(self, packet):
+        index, feature, tag = packet[1], packet[2], packet[3]
+        fn = tag >> 4
+        params = packet[4:]
+        out = []
+        if self.stale_first:
+            self.stale_first = False
+            # An answer to someone else's request: same feature, other swid.
+            out.append(bytes([0x11, index, feature, (tag & 0xF0) | ((tag + 1) & 0x0F)]) + b"\xEE" * 16)
+        if index != self.slot or self.offline:
+            out.append(bytes([0x10, index, 0x8F, feature, tag, 0x08, 0x00]))
+            return out
+        if feature == 0:
+            wanted = (params[0] << 8) | params[1]
+            out.append(self.reply(packet, [self.features.get(wanted, 0), 0, 0]))
+        elif feature == 9 and self.extended:
+            if fn == 2:
+                page = params[2]
+                chunk = self.ranges[page * 13:(page + 1) * 13]
+                out.append(self.reply(packet, [0, 0, page] + list(chunk)))
+            elif fn == 5:
+                out.append(self.reply(packet, [0, self.dpi >> 8, self.dpi & 0xFF, 0x03, 0x20, 0, 0, 0, 0, 0x02]))
+            elif fn == 6:
+                if self.mode == 1:
+                    self.rejected_onboard_write = True
+                    out.append(self.error(packet, 0x05))
+                else:
+                    self.dpi = (params[1] << 8) | params[2]
+                    out.append(self.reply(packet, list(params[:6])))
+        elif feature == 9:
+            if fn == 1:
+                out.append(self.reply(packet, [0, 0x01, 0x90, 0x03, 0x20, 0x06, 0x40, 0, 0]))
+            elif fn == 2:
+                out.append(self.reply(packet, [0, self.dpi >> 8, self.dpi & 0xFF, 0x03, 0x20]))
+            elif fn == 3:
+                self.dpi = (params[1] << 8) | params[2]
+                out.append(self.reply(packet, list(params[:3])))
+        elif feature == 0x0D:
+            if fn == 2:
+                out.append(self.reply(packet, [self.mode]))
+            elif fn == 1:
+                self.mode = params[0]
+                out.append(self.reply(packet, [self.mode]))
+        return out
+
+
+class LogiTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.devices = []
+
+    def tearDown(self):
+        for d in self.devices:
+            d.close()
+
+    def fake(self, **kw):
+        mouse = FakeLogi(**kw)
+        d = FakeDevice(mouse)
+        self.devices.append(d)
+        return mouse, d
+
+    def test_dpi_list_parsing(self):
+        words = logi.words_of(bytes.fromhex("0064e00a03e8e032abe00000"))
+        self.assertEqual(words, [100, 0xE00A, 1000, 0xE032, 44000])
+        self.assertIsNone(logi.words_of(bytes.fromhex("0064")))
+        self.assertEqual(logi.parse_spans(words), [(100, 1000, 10), (1000, 44000, 50)])
+        self.assertEqual(logi.parse_spans([400, 800, 1600]), [(400, 400, 0), (800, 800, 0), (1600, 1600, 0)])
+
+    def test_snap_to_the_nearest_step_the_sensor_takes(self):
+        spans = [(100, 1000, 10), (1000, 44000, 50)]
+        self.assertEqual(logi.snap(853, spans), 850)
+        self.assertEqual(logi.snap(1030, spans), 1050)
+        self.assertEqual(logi.snap(50, spans), 100)
+        self.assertEqual(logi.snap(60000, spans), 44000)
+        self.assertEqual(logi.snap(1234, []), 1234)
+        self.assertEqual(logi.snap(1000, [(400, 400, 0), (1600, 1600, 0)]), 400)
+
+    def test_paired_slots_come_from_child_nodes_only(self):
+        make_sysfs(self.root, {"hidraw5": (hid_uevent(0x046D, 0xC54D), b"\x06\x00\xff", {
+            "0003:046D:4093.0007": "HID_PHYS=usb-0000:00:14.0-3/input2:1\n",
+            "0003:046D:4094.0008": "HID_PHYS=usb-0000:00:14.0-3/input2:3\n",
+            "0003:1B1C:0A6B.0009": "HID_PHYS=usb-0000:00:14.0-3/input2:4\n",
+            "0003:046D:4095.000A": "HID_PHYS=usb-0000:00:14.0-3/input2:9\n",
+        })})
+        old = logi.HIDRAW_ROOT
+        logi.HIDRAW_ROOT = self.root
+        try:
+            self.assertEqual(logi.paired_slots("hidraw5"), [1, 3])
+        finally:
+            logi.HIDRAW_ROOT = old
+
+    def test_candidates_are_the_hidpp_interface_of_known_receivers(self):
+        make_sysfs(self.root, {
+            "hidraw1": (hid_uevent(0x046D, 0xC54D), b"\x05\x01\x09\x02", {}),
+            "hidraw2": (hid_uevent(0x046D, 0xC54D), b"\x06\x00\xff\x09", {}),
+            "hidraw3": (hid_uevent(0x046D, 0xC999), b"\x06\x00\xff\x09", {}),
+        })
+        old = logi.HIDRAW_ROOT
+        logi.HIDRAW_ROOT = self.root
+        try:
+            self.assertEqual(list(logi.candidates()), ["hidraw2"])
+        finally:
+            logi.HIDRAW_ROOT = old
+
+    def test_a_stale_answer_is_not_taken_for_this_request(self):
+        _mouse, d = self.fake(stale_first=True)
+        self.assertEqual(logi.feature_index(d.fd, 1, 0x2202), 9)
+
+    def test_an_unlinked_mouse_is_offline(self):
+        _mouse, d = self.fake(offline=True)
+        with self.assertRaises(logi.Offline):
+            logi.find_mouse(d.fd, [1])
+
+    def test_extended_ranges_are_joined_across_pages(self):
+        _mouse, d = self.fake()
+        self.assertEqual(logi.dpi_spans(d.fd, 1, 9, True), [(100, 1000, 10), (1000, 44000, 50)])
+
+    def test_legacy_dpi_list(self):
+        _mouse, d = self.fake(extended=False)
+        self.assertEqual(logi.dpi_spans(d.fd, 1, 9, False), [(400, 400, 0), (800, 800, 0), (1600, 1600, 0)])
+        self.assertEqual(logi.current_dpi(d.fd, 1, 9, False), 800)
+
+    def run_main(self, mouse_kw, argv):
+        mouse, d = self.fake(**mouse_kw)
+        make_sysfs(self.root, {"hidraw5": (hid_uevent(0x046D, 0xC54D), b"\x06\x00\xff", {
+            "0003:046D:4093.0007": "HID_PHYS=usb-0000:00:14.0-3/input2:1\n",
+        })})
+        dup = os.dup(d.fd)  # main closes the descriptor it is given
+        old_root, old_open = logi.HIDRAW_ROOT, logi.open_receiver
+        logi.HIDRAW_ROOT = self.root
+        logi.open_receiver = lambda: (dup, "hidraw5")
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = logi.main(["logi-dpi.py"] + argv)
+        finally:
+            logi.HIDRAW_ROOT, logi.open_receiver = old_root, old_open
+        return code, (json.loads(out.getvalue()) if out.getvalue() else None), mouse
+
+    def test_read(self):
+        code, data, _ = self.run_main({}, [])
+        self.assertEqual(code, 0)
+        self.assertEqual(data, {"dpi": 800, "min": 100, "max": 44000, "onboard": True})
+
+    def test_set_snaps_and_switches_to_host_mode_first(self):
+        code, data, mouse = self.run_main({}, ["set", "1234"])
+        self.assertEqual(code, 0)
+        self.assertEqual(data["dpi"], 1250)
+        self.assertIs(data["onboard"], False)
+        self.assertFalse(mouse.rejected_onboard_write)
+
+    def test_onboard_hands_control_back(self):
+        code, data, mouse = self.run_main({"onboard": False}, ["onboard"])
+        self.assertEqual(code, 0)
+        self.assertIs(data["onboard"], True)
+        self.assertEqual(mouse.mode, 1)
+
+    def test_offline_mouse_exits_3(self):
+        self.assertEqual(self.run_main({"offline": True}, [])[0], 3)
+
+    def test_bad_arguments_are_refused_before_any_device_is_opened(self):
+        for argv in (["set"], ["set", "abc"], ["set", "10"], ["set", "999999"], ["set", "-5"], ["dance"],
+                     ["onboard", "now"], ["set", "800", "x"]):
+            opened = []
+            old = logi.open_receiver
+            logi.open_receiver = lambda: opened.append(1)
+            try:
+                self.assertEqual(logi.main(["logi-dpi.py"] + argv), 1, argv)
+            finally:
+                logi.open_receiver = old
+            self.assertEqual(opened, [], argv)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -33,13 +33,15 @@ GET = 0x02
 PROP_LEVEL = 0x0F
 PROP_STATUS = 0x10
 PROP_BITMAP = 0x36
+HIDRAW_ROOT = "/sys/class/hidraw"
+DEV_DIR = "/dev"
 # _IOR('H', 0x03, struct hidraw_devinfo) — 8-byte devinfo.
 HIDIOCGRAWINFO = (2 << 30) | (8 << 16) | (ord("H") << 8) | 0x03
 
 
 def candidates():
     """Yield (path, product id) for every Bragi node, cable before receiver."""
-    root = "/sys/class/hidraw"
+    root = HIDRAW_ROOT
     try:
         names = os.listdir(root)
     except OSError:
@@ -60,7 +62,7 @@ def candidates():
             continue
         for pid in WIRED + (RECEIVER,):
             if f"{VID:08X}:{pid:08X}" in uevent:
-                found.append((pid == RECEIVER, "/dev/" + name, pid))
+                found.append((pid == RECEIVER, os.path.join(DEV_DIR, name), pid))
                 break
     for _receiver, path, pid in sorted(found):
         yield path, pid

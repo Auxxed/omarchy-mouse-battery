@@ -1,0 +1,162 @@
+// Tests for Logic.js, the bar widget's decisions. Run: node tests/test_logic.js
+const fs = require("fs")
+const path = require("path")
+const assert = require("assert")
+
+const src = fs.readFileSync(path.join(__dirname, "..", "Logic.js"), "utf8").replace(/^\.pragma library\s*/, "")
+const exported = "return {" + [...src.matchAll(/^(?:function|var) (\w+)/gm)].map(m => m[1]).join(",") + "}"
+const L = new Function(src + "\n" + exported)()
+
+let passed = 0
+function test(name, fn) {
+  try {
+    fn()
+    passed++
+  } catch (e) {
+    console.error("FAIL " + name)
+    throw e
+  }
+}
+
+const dev = (kind, percentage, extra) => Object.assign({ kind, percentage, present: true, ready: true, state: "discharging", model: "M" }, extra)
+
+test("one percent is one percent, not a 0-1 fraction", () => {
+  assert.strictEqual(L.lowest([dev("mouse", 1)], "mouse").percent, 1)
+  assert.strictEqual(L.lowest([dev("mouse", 0.6)], "mouse").percent, 1)
+  assert.strictEqual(L.lowest([dev("mouse", 100)], "mouse").percent, 100)
+})
+
+test("the device with the least charge of the asked kind wins", () => {
+  const list = [dev("mouse", 80), dev("headset", 5), dev("mouse", 30, { model: "B" }), dev("mouse", 55)]
+  const m = L.lowest(list, "mouse")
+  assert.deepStrictEqual([m.percent, m.model], [30, "B"])
+  assert.strictEqual(L.lowest(list, "headset").percent, 5)
+})
+
+test("absent, unready and nonsense readings are ignored", () => {
+  const list = [dev("mouse", 10, { present: false }), dev("mouse", 11, { ready: false }), dev("mouse", -1),
+    dev("mouse", 101), dev("mouse", NaN), dev("mouse", null), dev("mouse", ""), null, dev("mouse", 70)]
+  assert.strictEqual(L.lowest(list, "mouse").percent, 70)
+  assert.strictEqual(L.lowest([], "mouse"), null)
+  assert.strictEqual(L.lowest(undefined, "mouse"), null)
+})
+
+test("model names are cleaned before they reach the bar", () => {
+  const m = L.lowest([dev("mouse", 50, { model: "<b>PRO</b>\u202E X\n2" + "x".repeat(80) })], "mouse")
+  assert.ok(!/[<>\u202E\n]/.test(m.model))
+  assert.strictEqual(m.model.length, 48)
+  assert.ok(m.model.startsWith("bPRO/b X2"))
+})
+
+test("low threshold falls back to 20 outside 1-99", () => {
+  assert.strictEqual(L.lowPercent(15), 15)
+  assert.strictEqual(L.lowPercent("25"), 25)
+  assert.strictEqual(L.lowPercent(14.6), 15)
+  for (const bad of [0, 100, -3, "x", null, undefined, "", NaN, Infinity]) assert.strictEqual(L.lowPercent(bad), 20, String(bad))
+})
+
+test("DPI presets are deduplicated, bounded, sorted and capped", () => {
+  assert.deepStrictEqual(L.dpiPresets([1600, 800, "800", 10, 50000, "x", 1200.4]), [800, 1200, 1600])
+  assert.deepStrictEqual(L.dpiPresets("800,1600"), [])
+  assert.deepStrictEqual(L.dpiPresets(null), [])
+  assert.strictEqual(L.dpiPresets(Array.from({ length: 40 }, (_, i) => 100 + i * 100)).length, 24)
+})
+
+test("DPI options keep the sensor range and always offer the current value", () => {
+  const opts = L.dpiOptions([400, 800, 1600, 50000], 1250, 100, 25600)
+  assert.deepStrictEqual(opts.map(o => o.value), ["400", "800", "1250", "1600"])
+  assert.strictEqual(opts[2].label, "1250 DPI")
+  // An unknown range (max 0) filters nothing.
+  assert.deepStrictEqual(L.dpiOptions([400, 800], -1, 0, 0).map(o => o.value), ["400", "800"])
+})
+
+test("the headset reader's line is validated", () => {
+  assert.deepStrictEqual(L.parseHeadset('{"percent":39,"charging":true,"full":false,"wired":true}'),
+    { percent: 39, charging: true, full: false, wired: true })
+  assert.strictEqual(L.parseHeadset('{"percent":"39"}'), null)
+  assert.strictEqual(L.parseHeadset('{"percent":101}'), null)
+  assert.strictEqual(L.parseHeadset("[39]"), null)
+  assert.strictEqual(L.parseHeadset("not json"), null)
+  assert.strictEqual(L.parseHeadset('{"percent":39,"pad":"' + "x".repeat(200) + '"}'), null)
+  // Only literal true counts.
+  assert.strictEqual(L.parseHeadset('{"percent":5,"charging":"yes"}').charging, false)
+})
+
+test("the DPI reader's line is validated", () => {
+  assert.deepStrictEqual(L.parseDpi('{"dpi":800,"min":100,"max":44000,"onboard":true}'), { dpi: 800, min: 100, max: 44000, onboard: 1 })
+  assert.strictEqual(L.parseDpi('{"dpi":800,"onboard":false}').onboard, 0)
+  assert.strictEqual(L.parseDpi('{"dpi":800,"onboard":null}').onboard, -1)
+  assert.deepStrictEqual(L.parseDpi('{"dpi":800,"min":900,"max":100}'), { dpi: 800, min: 900, max: 0, onboard: -1 })
+  assert.strictEqual(L.parseDpi('{"dpi":0}'), null)
+  assert.strictEqual(L.parseDpi('{"dpi":70000}'), null)
+})
+
+test("reader exit codes", () => {
+  assert.strictEqual(L.readerState(2), "noaccess")
+  assert.strictEqual(L.readerState(3), "off")
+  assert.strictEqual(L.readerState(1), "none")
+  assert.strictEqual(L.readerState(-1), "none")
+})
+
+test("headset polling backs off only after three misses", () => {
+  assert.strictEqual(L.headsetPollMs(0, ""), 30000)
+  assert.strictEqual(L.headsetPollMs(2, "off"), 30000)
+  assert.strictEqual(L.headsetPollMs(3, "off"), 120000)
+  assert.strictEqual(L.headsetPollMs(9, "none"), 120000)
+  // Waiting for access costs nothing (open fails), so it stays quick.
+  assert.strictEqual(L.headsetPollMs(9, "noaccess"), 30000)
+})
+
+test("one low alert per discharge, re-armed by charging or +5", () => {
+  let s = { warned: false }
+  const step = (pct, charging) => { const r = L.trackLow(s.warned, pct, charging, 20); s = r; return r.notify }
+  assert.strictEqual(step(25, false), false)
+  assert.strictEqual(step(20, false), true)
+  assert.strictEqual(step(19, false), false)
+  assert.strictEqual(step(24, false), false) // within 5: still warned
+  assert.strictEqual(step(18, false), false)
+  assert.strictEqual(step(18, true), false) // on the charger re-arms
+  assert.strictEqual(step(18, false), true)
+  assert.strictEqual(step(26, false), false) // 26 > 25 re-arms
+  assert.strictEqual(step(20, false), true)
+  assert.strictEqual(step(-1, false), false) // unknown keeps the state
+  assert.strictEqual(s.warned, true)
+})
+
+test("charged alert only after it was seen charging below full", () => {
+  let s = { filling: false }
+  const step = (pct, charging, done) => { const r = L.trackFull(s.filling, pct, charging, done); s = r; return r.notify }
+  assert.strictEqual(step(100, true, true), false) // already full at start-up
+  assert.strictEqual(step(100, false, false), false)
+  assert.strictEqual(step(60, true, false), false)
+  assert.strictEqual(step(99, true, false), false)
+  assert.strictEqual(step(100, true, true), true)
+  assert.strictEqual(step(100, true, true), false) // once
+  assert.strictEqual(step(80, true, false), false)
+  assert.strictEqual(step(80, false, false), false) // unplugged early: no alert later
+  assert.strictEqual(step(100, true, true), false)
+})
+
+test("state words", () => {
+  assert.strictEqual(L.stateWord("full", 100, 20), "full")
+  assert.strictEqual(L.stateWord("charging", 10, 20), "charging")
+  assert.strictEqual(L.stateWord("pending", 50, 20), "waiting to charge")
+  assert.strictEqual(L.stateWord("empty", 50, 20), "charge it")
+  assert.strictEqual(L.stateWord("discharging", 20, 20), "charge it")
+  assert.strictEqual(L.stateWord("discharging", 21, 20), "in use")
+  assert.ok(L.onCharger("pending") && L.onCharger("full") && !L.onCharger("discharging"))
+})
+
+test("chips keep a glyph on vertical bars", () => {
+  assert.strictEqual(L.chip("M", 53, false, false, "+"), "M 53%")
+  assert.strictEqual(L.chip("M", 53, true, false, "+"), "M 53%+")
+  assert.strictEqual(L.chip("M", 53, true, true, "+"), "M\n53")
+})
+
+test("only plain absolute paths go to the terminal launcher", () => {
+  assert.ok(L.safeScriptPath("/home/a/.config/omarchy/plugins/auxxed.mouse-battery/setup-battery.sh"))
+  for (const bad of ["relative.sh", "/home/a b/s.sh", "/x/$(id)/s.sh", "/x/'/s.sh", "/x/../s.sh", "/x;rm", "", null])
+    assert.ok(!L.safeScriptPath(bad), String(bad))
+})
+
+console.log(passed + " passed")

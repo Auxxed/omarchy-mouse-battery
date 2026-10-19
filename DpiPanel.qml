@@ -23,6 +23,15 @@ Panel {
   readonly property var dpiOptions: hostWidget ? hostWidget.dpiOptions : []
   readonly property bool dpiBusy: hostWidget ? hostWidget.dpiBusy === true : false
   readonly property bool hostMode: hostWidget ? hostWidget.dpiOnboard === 0 : false
+  readonly property string dpiState: hostWidget ? hostWidget.dpiState : ""
+  // The picker shows only while a Logitech mouse with adjustable DPI
+  // answers; other mice never see it. A sleeping one keeps its presets in
+  // Settings, and its device row says it is asleep.
+  readonly property bool showDpi: dpiState === "ready"
+  readonly property bool hasDpiMouse: dpiState === "ready" || dpiState === "off"
+  readonly property string dpiNote: dpiBusy ? "Talking to the mouse\u2026" : ""
+  readonly property bool needsAccess: hostWidget ? hostWidget.needsAccess === true : false
+  readonly property bool waitingForAccess: hostWidget ? hostWidget.setupWatchRunning === true : false
   property bool showSettings: false
 
   // Common sensor steps offered as DPI presets, plus whatever the settings
@@ -96,7 +105,7 @@ Panel {
       blocked: root.popupOpen
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
-      onActivateRequested: if (dpiDropdown.enabled) dpiDropdown.open()
+      onActivateRequested: if (dpiDropdown.visible && dpiDropdown.enabled) dpiDropdown.open()
 
       Column {
         id: content
@@ -190,11 +199,36 @@ Panel {
           }
         }
 
-        PanelSeparator { width: parent.width; foreground: root.foreground }
+        Button {
+          width: parent.width
+          visible: root.needsAccess && root.hostWidget && root.hostWidget.canRunSetup
+          enabled: !root.waitingForAccess
+          opacity: enabled ? 1 : 0.5
+          bordered: true
+          iconText: "\u{F0306}"
+          text: root.waitingForAccess ? "Waiting for access\u2026" : "Allow access\u2026"
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          onClicked: if (root.hostWidget) root.hostWidget.runSetup()
+        }
+
+        Text {
+          width: parent.width
+          visible: root.needsAccess
+          textFormat: Text.PlainText
+          text: "Opens a terminal that installs the udev rules for the HS80 and the Logitech receiver. It asks for your password once."
+          color: root.dimmed
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.Wrap
+        }
+
+        PanelSeparator { width: parent.width; foreground: root.foreground; visible: root.showDpi }
 
         Dropdown {
           id: dpiDropdown
           width: parent.width
+          visible: root.showDpi
           label: "Mouse DPI"
           enabled: root.dpi > 0 && root.dpiOptions.length > 0 && !root.dpiBusy
           opacity: enabled ? 1 : 0.5
@@ -207,7 +241,7 @@ Panel {
 
         Text {
           width: parent.width
-          visible: root.hostMode && !root.dpiBusy
+          visible: root.showDpi && root.hostMode && !root.dpiBusy
           textFormat: Text.PlainText
           text: "Set from here, so the mouse's saved profile is paused until it power-cycles."
           color: root.dimmed
@@ -217,7 +251,7 @@ Panel {
         }
 
         Button {
-          visible: root.hostMode
+          visible: root.showDpi && root.hostMode
           enabled: !root.dpiBusy
           opacity: enabled ? 1 : 0.5
           bordered: true
@@ -229,11 +263,9 @@ Panel {
 
         Text {
           width: parent.width
-          visible: text !== ""
+          visible: root.showDpi && text !== ""
           textFormat: Text.PlainText
-          text: root.dpiBusy
-            ? "Talking to the mouse…"
-            : (root.hostWidget ? root.hostWidget.dpiNote : "")
+          text: root.dpiNote
           color: root.dimmed
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
@@ -291,6 +323,7 @@ Panel {
           MultiSelect {
             id: presetSelect
             width: parent.width
+            visible: root.hasDpiMouse
             label: "DPI presets"
             foreground: root.foreground
             fontFamily: root.fontFamily

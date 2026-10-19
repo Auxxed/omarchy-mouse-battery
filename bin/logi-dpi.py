@@ -44,6 +44,8 @@ DPI_MIN = 50
 DPI_MAX = 44000
 # A sleeping PRO X 2 takes up to ~1.5 s to answer the first request.
 WAKE_TIMEOUT = 2.5
+HIDRAW_ROOT = "/sys/class/hidraw"
+DEV_DIR = "/dev"
 # _IOR('H', 0x03, struct hidraw_devinfo) — 8-byte devinfo.
 HIDIOCGRAWINFO = (2 << 30) | (8 << 16) | (ord("H") << 8) | 0x03
 
@@ -57,7 +59,7 @@ class Offline(Exception):
 
 
 def candidates():
-    root = "/sys/class/hidraw"
+    root = HIDRAW_ROOT
     try:
         names = os.listdir(root)
     except OSError:
@@ -87,7 +89,7 @@ def paired_slots(name):
     ends in ":<slot>". Asking an empty slot instead makes the driver
     re-enumerate the whole receiver, so only these slots are queried.
     """
-    device = os.path.join("/sys/class/hidraw", name, "device")
+    device = os.path.join(HIDRAW_ROOT, name, "device")
     slots = []
     try:
         children = os.listdir(device)
@@ -127,7 +129,7 @@ def open_receiver():
     denied = False
     for name in candidates():
         try:
-            fd = os.open("/dev/" + name, os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
+            fd = os.open(os.path.join(DEV_DIR, name), os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
         except OSError as exc:
             if exc.errno in (errno.EACCES, errno.EPERM):
                 denied = True
