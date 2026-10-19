@@ -53,7 +53,7 @@ function dpiOptions(presets, dpi, min, max) {
   return opts
 }
 
-// UPower devices arrive as {kind, present, ready, percentage, state, model},
+// UPower devices arrive as {kind, present, ready, percentage (0-1), state, model},
 // with state one of "charging", "full", "pending", "empty", "discharging",
 // "unknown". Returns the live one of `kind` with the least charge, or null.
 function lowest(devices, kind) {
@@ -62,9 +62,10 @@ function lowest(devices, kind) {
     var d = devices[i]
     if (!d || d.kind !== kind || d.present !== true || d.ready === false) continue
     var raw = Number(d.percentage)
-    if (d.percentage === null || d.percentage === "" || !isFinite(raw) || raw < 0 || raw > 100) continue
-    // UPower reports 0-100 for every device type, so 1 means 1%.
-    var pct = Math.round(raw)
+    if (d.percentage === null || d.percentage === "" || !isFinite(raw) || raw < 0 || raw > 1) continue
+    // Quickshell hands UPower's level over as a 0-1 fraction (0.74 is 74%),
+    // the same scale Omarchy's own battery service multiplies by 100.
+    var pct = Math.round(raw * 100)
     if (best && pct >= best.percent) continue
     best = { percent: pct, state: String(d.state || "unknown"), model: plain(d.model, 48) }
   }

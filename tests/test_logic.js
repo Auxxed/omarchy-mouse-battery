@@ -20,29 +20,32 @@ function test(name, fn) {
 
 const dev = (kind, percentage, extra) => Object.assign({ kind, percentage, present: true, ready: true, state: "discharging", model: "M" }, extra)
 
-test("one percent is one percent, not a 0-1 fraction", () => {
-  assert.strictEqual(L.lowest([dev("mouse", 1)], "mouse").percent, 1)
-  assert.strictEqual(L.lowest([dev("mouse", 0.6)], "mouse").percent, 1)
-  assert.strictEqual(L.lowest([dev("mouse", 100)], "mouse").percent, 100)
+test("Quickshell's 0-1 fraction becomes a whole percent", () => {
+  // The real PRO X 2 at 74% arrives as 0.74; reading it as 0-100 showed 1%.
+  assert.strictEqual(L.lowest([dev("mouse", 0.74)], "mouse").percent, 74)
+  assert.strictEqual(L.lowest([dev("mouse", 0.01)], "mouse").percent, 1)
+  assert.strictEqual(L.lowest([dev("mouse", 0.006)], "mouse").percent, 1)
+  assert.strictEqual(L.lowest([dev("mouse", 1)], "mouse").percent, 100)
+  assert.strictEqual(L.lowest([dev("mouse", 0)], "mouse").percent, 0)
 })
 
 test("the device with the least charge of the asked kind wins", () => {
-  const list = [dev("mouse", 80), dev("headset", 5), dev("mouse", 30, { model: "B" }), dev("mouse", 55)]
+  const list = [dev("mouse", 0.8), dev("headset", 0.05), dev("mouse", 0.3, { model: "B" }), dev("mouse", 0.55)]
   const m = L.lowest(list, "mouse")
   assert.deepStrictEqual([m.percent, m.model], [30, "B"])
   assert.strictEqual(L.lowest(list, "headset").percent, 5)
 })
 
 test("absent, unready and nonsense readings are ignored", () => {
-  const list = [dev("mouse", 10, { present: false }), dev("mouse", 11, { ready: false }), dev("mouse", -1),
-    dev("mouse", 101), dev("mouse", NaN), dev("mouse", null), dev("mouse", ""), null, dev("mouse", 70)]
+  const list = [dev("mouse", 0.1, { present: false }), dev("mouse", 0.11, { ready: false }), dev("mouse", -0.01),
+    dev("mouse", 1.01), dev("mouse", 74), dev("mouse", NaN), dev("mouse", null), dev("mouse", ""), null, dev("mouse", 0.7)]
   assert.strictEqual(L.lowest(list, "mouse").percent, 70)
   assert.strictEqual(L.lowest([], "mouse"), null)
   assert.strictEqual(L.lowest(undefined, "mouse"), null)
 })
 
 test("model names are cleaned before they reach the bar", () => {
-  const m = L.lowest([dev("mouse", 50, { model: "<b>PRO</b>\u202E X\n2" + "x".repeat(80) })], "mouse")
+  const m = L.lowest([dev("mouse", 0.5, { model: "<b>PRO</b>\u202E X\n2" + "x".repeat(80) })], "mouse")
   assert.ok(!/[<>\u202E\n]/.test(m.model))
   assert.strictEqual(m.model.length, 48)
   assert.ok(m.model.startsWith("bPRO/b X2"))

@@ -149,8 +149,13 @@ class Hs80Tests(unittest.TestCase):
         self.assertEqual(hs80.read_bragi(d.fd, True, False), (56, True, False))
 
     def test_receiver_reads_the_listed_headset(self):
-        d = self.device(bragi({(0, 0x36): b"\x02", (1, 0x0F): tenths(1000), (1, 0x10): b"\x02"}))
+        d = self.device(bragi({(0, 0x36): b"\x02", (1, 0x0F): tenths(1000), (1, 0x10): b"\x03"}))
         self.assertEqual(hs80.read_bragi(d.fd, False, False), (100, False, True))
+
+    def test_status_two_is_on_battery_not_full(self):
+        # The real HS80 answers 02 unplugged at 89% (raw level 7a03).
+        d = self.device(bragi({(0, 0x36): b"\x02", (1, 0x0F): bytes.fromhex("7a03"), (1, 0x10): b"\x02"}))
+        self.assertEqual(hs80.read_bragi(d.fd, False, False), (89, False, False))
 
     def test_headset_off_is_one_write(self):
         d = self.device(bragi({(0, 0x36): b"\x00"}))

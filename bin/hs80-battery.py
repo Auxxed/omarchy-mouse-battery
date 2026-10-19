@@ -183,9 +183,10 @@ def read_bragi(fd, wired, probe):
         pct = percent_of(level)
         if pct is None:
             continue
-        # 0 discharging, 1 charging, 2 full, 3 error.
+        # 1 charging (seen on the cable), 2 on battery (seen unplugged at
+        # 89%), 3 full. Anything else counts as neither.
         code = status[0] if status else 0
-        return pct, code == 1, code == 2
+        return pct, code == 1, code == 3
     return None
 
 
