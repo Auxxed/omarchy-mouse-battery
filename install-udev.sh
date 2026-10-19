@@ -1,6 +1,7 @@
 #!/usr/bin/bash
-# One-time: let the seated user read the HS80 receiver's battery reports
-# and talk to the Logitech receiver for the DPI picker.
+# One-time: let the seated user read the HS80's battery reports (through
+# its receiver or its USB cable) and talk to the Logitech receiver for the
+# DPI picker.
 # Run as root: sudo ./install-udev.sh
 #
 # The rule bytes are embedded below rather than read from a sibling file.
@@ -19,11 +20,12 @@ TMP="$(mktemp /etc/udev/rules.d/.71-corsair-hs80-battery.rules.XXXXXXXXXX)"
 trap 'rm -f -- "$TMP"' EXIT
 
 cat >"$TMP" <<'RULE'
-# Corsair HS80 RGB Wireless receiver (1b1c:0a6b).
+# Corsair HS80 RGB Wireless: its receiver (1b1c:0a6b), and the headset
+# itself on its USB cable (0a69 switched on, 0a6a switched off and charging).
 # TAG+="uaccess" lets the seated user read the vendor hidraw node the
 # battery reports travel on. Named 71- so 73-seat-late.rules still applies
 # the ACL. This rule does not run any program.
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1b1c", ATTRS{idProduct}=="0a6b", MODE="0660", GROUP="input", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1b1c", ATTRS{idProduct}=="0a6b|0a69|0a6a", MODE="0660", GROUP="input", TAG+="uaccess"
 RULE
 chmod 644 "$TMP"
 mv -f -T -- "$TMP" "$DEST"
@@ -41,6 +43,18 @@ chmod 644 "$TMP"
 mv -f -T -- "$TMP" "$DEST_LOGI"
 
 udevadm control --reload-rules
-udevadm trigger --action=add --subsystem-match=hidraw
-udevadm trigger --action=change --subsystem-match=hidraw
+# Re-apply the rules to the nodes they cover and nothing else. A blanket
+# trigger over every hidraw node re-announces unrelated devices, and a game
+# running under Proton lost its Steam Controller that way. A change event is
+# enough: 73-seat-late.rules grants uaccess on every action but remove.
+for node in /sys/class/hidraw/hidraw*; do
+  [[ -r $node/device/uevent ]] || continue
+  case $(grep -m1 '^HID_ID=' "$node/device/uevent" || true) in
+  HID_ID=0003:00001B1C:00000A6B | HID_ID=0003:00001B1C:00000A69 | HID_ID=0003:00001B1C:00000A6A | \
+    HID_ID=0003:0000046D:0000C539 | HID_ID=0003:0000046D:0000C53A | HID_ID=0003:0000046D:0000C53F | \
+    HID_ID=0003:0000046D:0000C547 | HID_ID=0003:0000046D:0000C54D)
+    udevadm trigger --action=change -- "$node"
+    ;;
+  esac
+done
 echo "Installed $DEST $DEST_LOGI"

@@ -1,14 +1,18 @@
 #!/usr/bin/python3 -I
-"""Read the Corsair HS80 battery from its USB receiver.
+"""Read the Corsair HS80 battery from its USB receiver or its USB cable.
 
-UPower never sees this headset. The receiver speaks Corsair's Bragi HID
-protocol on the interface whose report descriptor uses usage page 0xFF42.
-This prints one JSON object and exits:
+UPower never sees this headset. It speaks Corsair's Bragi HID protocol on
+the interface whose report descriptor uses usage page 0xFF42: through the
+wireless receiver (1b1c:0a6b), or directly while it is plugged in with its
+USB cable (1b1c:0a69 switched on, 1b1c:0a6a switched off and charging).
+The cable is tried first, since the receiver loses the headset while it is
+wired. This prints one JSON object and exits:
 
-    {"percent": 0-100, "charging": true|false}
+    {"percent": 0-100, "charging": true|false, "full": true|false, "wired": true|false}
 
-Exit 0 with a reading, 2 when the receiver is plugged in but not readable,
-1 when there is nothing to report (unplugged, headset off, or no answer).
+Exit 0 with a reading, 2 when a headset node is plugged in but not readable
+(run setup-battery.sh), 3 when the receiver is there but the headset is off
+or out of range, 1 when there is nothing to report.
 """
 
 import errno
@@ -19,7 +23,8 @@ import sys
 import time
 
 VID = 0x1B1C
-PID = 0x0A6B
+RECEIVER = 0x0A6B
+WIRED = (0x0A69, 0x0A6A)
 USAGE_PAGE = b"\x06\x42\xff"
 PKT = 64
 REPORT_IN = 0x01
@@ -33,30 +38,35 @@ HIDIOCGRAWINFO = (2 << 30) | (8 << 16) | (ord("H") << 8) | 0x03
 
 
 def candidates():
+    """Yield (path, product id) for every Bragi node, cable before receiver."""
     root = "/sys/class/hidraw"
     try:
         names = os.listdir(root)
     except OSError:
         return
+    found = []
     for name in sorted(names):
         if not name.startswith("hidraw"):
             continue
         device = os.path.join(root, name, "device")
         try:
             with open(os.path.join(device, "uevent"), "r", encoding="ascii", errors="replace") as handle:
-                uevent = handle.read()
+                uevent = handle.read(4096)
             with open(os.path.join(device, "report_descriptor"), "rb") as handle:
                 descriptor = handle.read(4096)
         except OSError:
             continue
-        if f"{VID:08X}" not in uevent or f"{PID:08X}" not in uevent:
+        if f"{VID:08X}" not in uevent or USAGE_PAGE not in descriptor:
             continue
-        if USAGE_PAGE not in descriptor:
-            continue
-        yield "/dev/" + name
+        for pid in WIRED + (RECEIVER,):
+            if f"{VID:08X}:{pid:08X}" in uevent:
+                found.append((pid == RECEIVER, "/dev/" + name, pid))
+                break
+    for _receiver, path, pid in sorted(found):
+        yield path, pid
 
 
-def identity_matches(fd):
+def identity_matches(fd, pid):
     import fcntl
     import struct
 
@@ -64,25 +74,8 @@ def identity_matches(fd):
         raw = fcntl.ioctl(fd, HIDIOCGRAWINFO, b"\x00" * 8)
     except OSError:
         return False
-    _bustype, vendor, product = struct.unpack("<Ihh", raw)
-    return vendor == VID and product == PID
-
-
-def open_receiver():
-    denied = False
-    for path in candidates():
-        try:
-            fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
-        except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EPERM):
-                denied = True
-            continue
-        if identity_matches(fd):
-            return fd
-        os.close(fd)
-    if denied:
-        raise PermissionError("hidraw")
-    return None
+    _bustype, vendor, product = struct.unpack("<IHH", raw)
+    return vendor == VID and product == pid
 
 
 def drain(fd):
@@ -135,19 +128,12 @@ def get_prop(fd, child, prop, timeout):
 
 
 def percent_of(value):
-    if not value:
+    # The level is a little-endian count of tenths of a percent.
+    if not value or len(value) < 2:
         return None
-    byte = value[0]
-    if 0 <= byte <= 100 and (len(value) < 2 or value[1] == 0):
-        return byte
-    if len(value) >= 2:
-        word = value[0] | (value[1] << 8)
-        if 0 <= word <= 100:
-            return word
-        if 100 < word <= 1000:
-            return int(round(word / 10))
-    if 0 <= byte <= 100:
-        return byte
+    tenths = value[0] | (value[1] << 8)
+    if 0 <= tenths <= 1000:
+        return int(round(tenths / 10))
     return None
 
 
@@ -163,11 +149,16 @@ def children_of(bitmap_value):
     return found
 
 
-def read_bragi(fd, probe):
-    bitmap = get_prop(fd, 0, PROP_BITMAP, 0.4)
-    if probe:
-        print("bitmap", "none" if bitmap is None else bitmap[:4].hex())
-    for child in children_of(bitmap):
+def read_bragi(fd, wired, probe):
+    if wired:
+        # On the cable the headset answers as the root device itself.
+        children = [0]
+    else:
+        bitmap = get_prop(fd, 0, PROP_BITMAP, 0.4)
+        if probe:
+            print("bitmap", "none" if bitmap is None else bitmap[:4].hex())
+        children = children_of(bitmap)
+    for child in children:
         level = get_prop(fd, child, PROP_LEVEL, 0.4)
         status = get_prop(fd, child, PROP_STATUS, 0.4) if level is not None else None
         if probe:
@@ -218,9 +209,27 @@ def read_legacy(fd, probe):
     return pct, bool(charging), False
 
 
-def emit(pct, charging, full=False):
+def read_node(path, pid, probe):
+    """Return a reading, None when the node answers nothing, or raise OSError."""
+    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        if not identity_matches(fd, pid):
+            return None
+        wired = pid in WIRED
+        if probe:
+            print("node", path, f"{pid:04x}", "cable" if wired else "receiver")
+        drain(fd)
+        reading = read_bragi(fd, wired, probe)
+        if reading is None and not wired:
+            reading = read_legacy(fd, probe)
+        return reading
+    finally:
+        os.close(fd)
+
+
+def emit(pct, charging, full, wired):
     json.dump(
-        {"percent": pct, "charging": bool(charging), "full": bool(full)},
+        {"percent": pct, "charging": bool(charging), "full": bool(full), "wired": bool(wired)},
         sys.stdout,
         separators=(",", ":"),
     )
@@ -230,30 +239,26 @@ def emit(pct, charging, full=False):
 
 def main(argv):
     probe = "--probe" in argv
-    fd = None
-    try:
-        fd = open_receiver()
-    except PermissionError:
-        if probe:
-            print("permission")
+    denied = False
+    seen = False
+    for path, pid in candidates():
+        try:
+            reading = read_node(path, pid, probe)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                denied = True
+                if probe:
+                    print("permission", path)
+            continue
+        seen = True
+        if reading is not None:
+            emit(*reading, pid in WIRED)
+            return 0
+    if denied:
         return 2
-    if fd is None:
-        if probe:
-            print("absent")
-        return 1
-    try:
-        drain(fd)
-        reading = read_bragi(fd, probe)
-        if reading is None:
-            reading = read_legacy(fd, probe)
-    finally:
-        os.close(fd)
-    if reading is None:
-        if probe:
-            print("no-reading")
-        return 1
-    emit(*reading)
-    return 0
+    if probe:
+        print("no-reading" if seen else "absent")
+    return 3 if seen else 1
 
 
 if __name__ == "__main__":

@@ -4,14 +4,19 @@
 Talks HID++ 2.0 over the receiver's vendor hidraw node (interface 2, usage
 page 0xFF00). Newer mice (PRO X 2) expose 0x2202 EXTENDED_ADJUSTABLE_DPI,
 older ones 0x2201 ADJUSTABLE_DPI. While the mouse runs its onboard profiles
-(0x8100) it refuses DPI writes, so a set switches it to host mode first; it
-returns to its saved profile after a power cycle. Prints one JSON object:
+(0x8100) it refuses DPI writes, so a set switches it to host mode first. It
+returns to its saved profile after a power cycle, or on `onboard`. Prints
+one JSON object:
 
-    logi-dpi.py            {"dpi": 1600, "min": 100, "max": 32000, "step": 50}
-    logi-dpi.py set 800    {"dpi": 800, ...}
+    logi-dpi.py            {"dpi": 1600, "min": 100, "max": 44000, "onboard": true}
+    logi-dpi.py set 800    {"dpi": 800, ..., "onboard": false}
+    logi-dpi.py onboard    {"dpi": 800, ..., "onboard": true}
+
+"onboard" is null when the mouse has no onboard profiles.
 
 Exit 0 with a reading, 2 when the receiver is plugged in but not readable,
-1 when there is nothing to report (unplugged, mouse asleep, or no answer).
+3 when the mouse is paired but off or asleep, 1 when there is nothing to
+report (no receiver, nothing paired, or no DPI feature).
 """
 
 import errno
@@ -24,17 +29,31 @@ import time
 VID = 0x046D
 RECEIVERS = (0xC539, 0xC53A, 0xC53F, 0xC547, 0xC54D)
 USAGE_PAGE = b"\x06\x00\xff"
+REPORT_SHORT = 0x10
 REPORT_LONG = 0x11
 LONG_LEN = 20
-SWID = 0x0B
+ERROR_10 = 0x8F
+ERROR_20 = 0xFF
+FEATURE_ROOT = 0x0000
 FEATURE_DPI = 0x2201
 FEATURE_XDPI = 0x2202
 FEATURE_PROFILES = 0x8100
+MODE_ONBOARD = 0x01
 MODE_HOST = 0x02
 DPI_MIN = 50
 DPI_MAX = 44000
+# A sleeping PRO X 2 takes up to ~1.5 s to answer the first request.
+WAKE_TIMEOUT = 2.5
 # _IOR('H', 0x03, struct hidraw_devinfo) — 8-byte devinfo.
 HIDIOCGRAWINFO = (2 << 30) | (8 << 16) | (ord("H") << 8) | 0x03
+
+# Software ids 2-15, rotated per request. 0 marks device notifications and
+# the kernel's hid-logitech-hidpp uses 1.
+_swid = os.getpid() % 14 + 2
+
+
+class Offline(Exception):
+    """The receiver answered for the mouse: it is paired but not linked."""
 
 
 def candidates():
@@ -49,7 +68,7 @@ def candidates():
         device = os.path.join(root, name, "device")
         try:
             with open(os.path.join(device, "uevent"), "r", encoding="ascii", errors="replace") as handle:
-                uevent = handle.read()
+                uevent = handle.read(4096)
             with open(os.path.join(device, "report_descriptor"), "rb") as handle:
                 descriptor = handle.read(4096)
         except OSError:
@@ -58,7 +77,37 @@ def candidates():
             continue
         if not descriptor.startswith(USAGE_PAGE):
             continue
-        yield "/dev/" + name
+        yield name
+
+
+def paired_slots(name):
+    """Device slots the receiver has paired, read from the child HID nodes.
+
+    hid-logitech-dj gives each paired device a child node whose HID_PHYS
+    ends in ":<slot>". Asking an empty slot instead makes the driver
+    re-enumerate the whole receiver, so only these slots are queried.
+    """
+    device = os.path.join("/sys/class/hidraw", name, "device")
+    slots = []
+    try:
+        children = os.listdir(device)
+    except OSError:
+        return slots
+    for child in sorted(children):
+        if not child.startswith(f"0003:{VID:04X}:"):
+            continue
+        try:
+            with open(os.path.join(device, child, "uevent"), "r", encoding="ascii", errors="replace") as handle:
+                uevent = handle.read(4096)
+        except OSError:
+            continue
+        for line in uevent.splitlines():
+            if not line.startswith("HID_PHYS="):
+                continue
+            tail = line.rsplit(":", 1)[-1]
+            if tail.isdigit() and 1 <= int(tail) <= 6 and int(tail) not in slots:
+                slots.append(int(tail))
+    return sorted(slots)
 
 
 def identity_matches(fd):
@@ -74,16 +123,17 @@ def identity_matches(fd):
 
 
 def open_receiver():
+    """Return (fd, hidraw name) for the first receiver this user can open."""
     denied = False
-    for path in candidates():
+    for name in candidates():
         try:
-            fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
+            fd = os.open("/dev/" + name, os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
         except OSError as exc:
             if exc.errno in (errno.EACCES, errno.EPERM):
                 denied = True
             continue
         if identity_matches(fd):
-            return fd
+            return fd, name
         os.close(fd)
     if denied:
         raise PermissionError("hidraw")
@@ -102,13 +152,26 @@ def drain(fd):
             return
 
 
-def request(fd, index, feature, function, params=b"", timeout=0.5):
-    """Send one long HID++ 2.0 request; return the reply params or None."""
+def next_swid():
+    global _swid
+    _swid = 2 if _swid >= 0x0F else _swid + 1
+    return _swid
+
+
+def request(fd, index, feature, function, params=b"", timeout=1.0):
+    """Send one long HID++ 2.0 request; return the reply params or None.
+
+    Every request carries a fresh software id, so a late answer to an
+    earlier request, or another reader's traffic on the same receiver, is
+    never taken for this one. Raises Offline when the receiver itself
+    answers that the mouse is not linked.
+    """
+    tag = ((function & 0x0F) << 4) | next_swid()
     packet = bytearray(LONG_LEN)
     packet[0] = REPORT_LONG
     packet[1] = index
     packet[2] = feature
-    packet[3] = ((function & 0x0F) << 4) | SWID
+    packet[3] = tag
     packet[4:4 + len(params)] = params[:LONG_LEN - 4]
     try:
         os.write(fd, packet)
@@ -126,95 +189,161 @@ def request(fd, index, feature, function, params=b"", timeout=0.5):
             data = os.read(fd, 256)
         except BlockingIOError:
             continue
-        if len(data) < 5 or data[1] != index:
+        if len(data) < 6 or data[1] != index:
             continue
-        # HID++ 1.0 error (0x8F) or 2.0 error (0xFF) for this request.
-        if data[2] in (0x8F, 0xFF) and data[3] == feature and data[4] == packet[3]:
+        if data[0] == REPORT_SHORT and data[2] == ERROR_10 and data[3] == feature and data[4] == tag:
+            raise Offline()
+        if data[0] == REPORT_LONG and data[2] == ERROR_20 and data[3] == feature and data[4] == tag:
             return None
-        if data[0] == REPORT_LONG and data[2] == feature and data[3] == packet[3]:
-            return data[4:]
+        if data[0] == REPORT_LONG and data[2] == feature and data[3] == tag:
+            return bytes(data[4:LONG_LEN])
 
 
-def feature_index(fd, index, feature, timeout=0.5):
-    reply = request(fd, index, 0x00, 0, bytes([feature >> 8, feature & 0xFF]), timeout)
+def feature_index(fd, index, feature, timeout=1.0):
+    reply = request(fd, index, FEATURE_ROOT, 0, bytes([feature >> 8, feature & 0xFF]), timeout)
     if reply and reply[0] != 0:
         return reply[0]
     return None
 
 
-def find_mouse(fd):
-    """Return (device index, feature index, extended) for the first DPI-capable device."""
-    for index in range(1, 7):
-        feature = feature_index(fd, index, FEATURE_XDPI, 0.3)
-        if feature:
-            return index, feature, True
-        feature = feature_index(fd, index, FEATURE_DPI, 0.3)
-        if feature:
-            return index, feature, False
+def find_mouse(fd, slots):
+    """Return (slot, feature index, extended) for the first DPI-capable device.
+
+    The first request to each slot gets WAKE_TIMEOUT so a sleeping mouse
+    has time to answer. Raises Offline when a paired slot is not linked and
+    no other slot has a DPI feature.
+    """
+    offline = False
+    for index in slots:
+        try:
+            feature = feature_index(fd, index, FEATURE_XDPI, WAKE_TIMEOUT)
+            if feature:
+                return index, feature, True
+            feature = feature_index(fd, index, FEATURE_DPI)
+            if feature:
+                return index, feature, False
+        except Offline:
+            offline = True
+    if offline:
+        raise Offline()
     return None
 
 
-def parse_words(data):
-    """Split a DPI list into (values, step); 0xE000+ words are step markers."""
-    values = []
-    step = 0
+def words_of(data):
+    """Big-endian words up to the 0x0000 terminator; None while unterminated."""
+    words = []
     for i in range(0, len(data) - 1, 2):
         word = (data[i] << 8) | data[i + 1]
         if word == 0:
+            return words
+        words.append(word)
+    return None
+
+
+def parse_spans(words):
+    """Turn a DPI list into [(low, high, step)] spans.
+
+    A word with the top three bits set is a step marker: values from the
+    word before it up to the word after it go up by that step. Any other
+    word is a single value, kept as (value, value, 0).
+    """
+    spans = []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word >> 13 != 0b111:
+            spans.append((word, word, 0))
+            i += 1
+            continue
+        if not spans or i + 1 >= len(words):
             break
-        if word >= 0xE000:
-            step = word & 0x1FFF
-        else:
-            values.append(word)
-    return values, step
+        step = word & 0x1FFF
+        low = spans[-1][1]
+        high = words[i + 1]
+        if step and high > low:
+            if spans[-1][0] == spans[-1][1]:
+                spans.pop()
+            spans.append((low, high, step))
+        i += 2
+    return spans
 
 
-def dpi_range(fd, index, feature, extended):
-    if not extended:
-        reply = request(fd, index, feature, 1, b"\x00")
-        values, step = parse_words(reply[1:] if reply else b"")
-    else:
-        # Ranges span pages of 13 bytes; a word can straddle a page break.
-        blob = bytearray()
+def dpi_spans(fd, index, feature, extended):
+    blob = bytearray()
+    words = None
+    if extended:
+        # getDpiRanges(sensor, direction, page): 13 bytes a page, and a word
+        # can straddle the page break, so pages are joined before parsing.
         for page in range(8):
             reply = request(fd, index, feature, 2, bytes([0, 0, page]))
             if not reply or reply[2] != page:
                 break
-            chunk = reply[3:16]
-            blob += chunk
-            if b"\x00\x00" in bytes(blob[len(blob) - len(chunk) - 1:]):
+            blob += reply[3:16]
+            words = words_of(bytes(blob))
+            if words is not None:
                 break
-        values, step = parse_words(bytes(blob))
-        # The finest step matters only near the low end; report none.
-        step = 0
-    if not values:
-        return None
-    return min(values), max(values), step
+    else:
+        reply = request(fd, index, feature, 1, b"\x00")
+        if reply:
+            blob += reply[1:16]
+        words = words_of(bytes(blob) + b"\x00\x00")
+    return parse_spans(words or [])
+
+
+def snap(target, spans):
+    """Nearest DPI the sensor accepts; spans can have different steps."""
+    best = None
+    for low, high, step in spans:
+        if target <= low:
+            value = low
+        elif target >= high:
+            value = high
+        elif step:
+            value = min(high, low + round((target - low) / step) * step)
+        else:
+            value = low
+        if best is None or abs(value - target) < abs(best - target):
+            best = value
+    return target if best is None else best
 
 
 def current_dpi(fd, index, feature, extended):
+    # Both features answer [sensor, dpi, default dpi, ...]. A dpi of 0 means
+    # the sensor runs at its default.
     reply = request(fd, index, feature, 5 if extended else 2, b"\x00")
-    if not reply or len(reply) < 3:
+    if not reply or len(reply) < 5:
         return None
-    return (reply[1] << 8) | reply[2]
+    dpi = (reply[1] << 8) | reply[2]
+    if dpi == 0:
+        dpi = (reply[3] << 8) | reply[4]
+    return dpi or None
 
 
-def host_mode(fd, index):
-    feature = feature_index(fd, index, FEATURE_PROFILES)
-    if not feature:
+def onboard_mode(fd, index, profiles):
+    """True on the mouse's own profile, False in host mode, None if unknown."""
+    if not profiles:
+        return None
+    reply = request(fd, index, profiles, 2)
+    if not reply:
+        return None
+    if reply[0] == MODE_ONBOARD:
         return True
-    mode = request(fd, index, feature, 2)
-    if mode and mode[0] == MODE_HOST:
-        return True
-    return request(fd, index, feature, 1, bytes([MODE_HOST])) is not None
+    if reply[0] == MODE_HOST:
+        return False
+    return None
 
 
-def set_dpi(fd, index, feature, extended, dpi):
+def set_mode(fd, index, profiles, mode):
+    return request(fd, index, profiles, 1, bytes([mode])) is not None
+
+
+def set_dpi(fd, index, feature, extended, profiles, dpi):
     hi, lo = dpi >> 8, dpi & 0xFF
     if not extended:
         return request(fd, index, feature, 3, bytes([0, hi, lo])) is not None
-    if not host_mode(fd, index):
-        return False
+    if profiles and onboard_mode(fd, index, profiles) is not False:
+        if not set_mode(fd, index, profiles, MODE_HOST):
+            return False
     lod = 0x02
     reply = request(fd, index, feature, 5, b"\x00")
     if reply and len(reply) >= 10:
@@ -222,10 +351,11 @@ def set_dpi(fd, index, feature, extended, dpi):
     return request(fd, index, feature, 6, bytes([0, hi, lo, hi, lo, lod])) is not None
 
 
-def emit(dpi, span):
-    low, high, step = span if span else (0, 0, 0)
+def emit(dpi, spans, onboard):
+    low = min(span[0] for span in spans) if spans else 0
+    high = max(span[1] for span in spans) if spans else 0
     json.dump(
-        {"dpi": dpi, "min": low, "max": high, "step": step},
+        {"dpi": dpi, "min": low, "max": high, "onboard": onboard},
         sys.stdout,
         separators=(",", ":"),
     )
@@ -234,40 +364,54 @@ def emit(dpi, span):
 
 
 def main(argv):
+    action = "read"
     target = None
-    if len(argv) >= 3 and argv[1] == "set":
-        if not argv[2].isdigit():
+    if len(argv) == 2 and argv[1] == "onboard":
+        action = "onboard"
+    elif len(argv) == 3 and argv[1] == "set":
+        if not argv[2].isdigit() or len(argv[2]) > 5:
             return 1
         target = int(argv[2])
         if not DPI_MIN <= target <= DPI_MAX:
             return 1
-    try:
-        fd = open_receiver()
-    except PermissionError:
-        return 2
-    if fd is None:
+        action = "set"
+    elif len(argv) != 1:
         return 1
     try:
+        opened = open_receiver()
+    except PermissionError:
+        return 2
+    if opened is None:
+        return 1
+    fd, name = opened
+    try:
+        slots = paired_slots(name)
+        if not slots:
+            return 1
         drain(fd)
-        found = find_mouse(fd)
+        found = find_mouse(fd, slots)
         if found is None:
             return 1
         index, feature, extended = found
-        span = dpi_range(fd, index, feature, extended)
-        if target is not None:
-            if span:
-                low, high, step = span
-                target = max(low, min(high, target))
-                if step:
-                    target = low + round((target - low) / step) * step
-            if not set_dpi(fd, index, feature, extended, target):
-                return 1
+        spans = dpi_spans(fd, index, feature, extended)
+        profiles = feature_index(fd, index, FEATURE_PROFILES)
+        if action == "set":
+            if spans:
+                target = snap(target, spans)
+            if not set_dpi(fd, index, feature, extended, profiles, target):
+                return 3
+        elif action == "onboard":
+            if not profiles or not set_mode(fd, index, profiles, MODE_ONBOARD):
+                return 3
         dpi = current_dpi(fd, index, feature, extended)
+        onboard = onboard_mode(fd, index, profiles)
+    except Offline:
+        return 3
     finally:
         os.close(fd)
     if dpi is None:
-        return 1
-    emit(dpi, span)
+        return 3
+    emit(dpi, spans, onboard)
     return 0
 
 

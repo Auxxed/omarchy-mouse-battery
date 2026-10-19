@@ -1,17 +1,21 @@
 import QtQuick
+import Quickshell
 import Quickshell.Io
 import Quickshell.Services.UPower
 import qs.Ui
 
-// Mouse charge comes from UPower. The HS80 receiver does not, so a short
-// reader talks to its vendor HID interface and this file only formats the
-// number that comes back.
+// Mouse charge comes from UPower. The HS80 never shows up there, so a short
+// reader talks to its vendor HID interface (receiver or USB cable) and this
+// file only formats the number that comes back. One instance, the first in
+// moduleWidgets, runs both readers and copies results to the others, so the
+// bars on several monitors never poll or write the same receiver at once.
 BarWidget {
   id: root
   moduleName: "auxxed.mouse-battery"
 
   readonly property string mouseGlyph: "\u{F037D}"
   readonly property string headsetGlyph: "\u{F02CE}"
+  readonly property string chargeGlyph: "\u{F0241}"
   readonly property int lowPercent: {
     var n = Number(setting("lowPercent", 20))
     if (!isFinite(n)) return 20
@@ -19,6 +23,7 @@ BarWidget {
     if (n < 1 || n > 99) return 20
     return n
   }
+  readonly property bool notifyLow: setting("notifyLow", true) !== false
   readonly property string pluginDir: {
     var url = String(Qt.resolvedUrl("."))
     if (url.indexOf("file://") === 0)
@@ -31,12 +36,15 @@ BarWidget {
   readonly property string dpiHelper: pluginDir + "/bin/logi-dpi.py"
 
   // DPI state from logi-dpi.py. dpiMin/dpiMax come from the mouse itself so
-  // presets outside its range never reach the dropdown.
+  // presets outside its range never reach the dropdown. dpiOnboard is 1 on
+  // the mouse's own profile, 0 in host mode, -1 when unknown.
   property int dpi: -1
   property int dpiMin: 0
   property int dpiMax: 0
+  property int dpiOnboard: -1
+  property bool dpiBusy: false
   property string dpiNote: ""
-  property int pendingDpi: -1
+  property var pendingDpiArgs: null
   readonly property var dpiPresets: {
     var raw = setting("dpiPresets", [400, 800, 1200, 1600, 2400, 3200, 6400])
     var out = []
@@ -99,41 +107,86 @@ BarWidget {
     || charge.state === UPowerDeviceState.PendingCharge
   )
 
+  // UPower drops a switched-off mouse to an untyped device, so the last
+  // reading is kept for the panel.
+  property int mouseLast: -1
+  property string mouseLastModel: ""
+
   property int headsetPercent: -1
   property bool headsetCharging: false
   property bool headsetFull: false
+  property bool headsetWired: false
   property int headsetMisses: 0
+  property int headsetLast: -1
+  // "" while reading or with no receiver, "off" when the receiver has no
+  // headset, "noaccess" when a headset node is not readable yet.
+  property string headsetNote: ""
+
+  property bool mouseWarned: false
+  property bool headsetWarned: false
 
   function plain(value, maxLen) {
     var text = String(value == null ? "" : value)
-    text = text.replace(/[<>&\u0000-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, "")
+    text = text.replace(/[<>&\u0000-\u001F\u007F-\u009F‎‏‪-‮⁦-⁩]/g, "")
     if (text.length > maxLen) text = text.slice(0, maxLen)
     return text
   }
 
-  function isLeader() {
+  function leader() {
     var items = bar && typeof bar.moduleWidgets === "function"
       ? bar.moduleWidgets(moduleName) : null
-    if (!items || !items.length) return true
-    return items[0] === root
+    if (!items || !items.length) return root
+    return items[0]
+  }
+
+  function isLeader() {
+    return leader() === root
+  }
+
+  function siblings() {
+    var items = bar && typeof bar.moduleWidgets === "function"
+      ? bar.moduleWidgets(moduleName) : null
+    var out = []
+    if (!items) return out
+    for (var i = 0; i < items.length; i++)
+      if (items[i] && items[i] !== root) out.push(items[i])
+    return out
   }
 
   function publishHeadset() {
-    var items = bar && typeof bar.moduleWidgets === "function"
-      ? bar.moduleWidgets(moduleName) : null
-    if (!items) return
+    var items = siblings()
     for (var i = 0; i < items.length; i++) {
       var item = items[i]
-      if (!item || item === root) continue
       item.headsetPercent = headsetPercent
       item.headsetCharging = headsetCharging
       item.headsetFull = headsetFull
+      item.headsetWired = headsetWired
       item.headsetMisses = headsetMisses
+      item.headsetLast = headsetLast
+      item.headsetNote = headsetNote
+    }
+  }
+
+  function publishDpi() {
+    var items = siblings()
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i]
+      item.dpi = dpi
+      item.dpiMin = dpiMin
+      item.dpiMax = dpiMax
+      item.dpiOnboard = dpiOnboard
+      item.dpiBusy = dpiBusy
+      item.dpiNote = dpiNote
     }
   }
 
   function refreshHeadset() {
-    if (!isLeader() || helper === "" || proc.running) return
+    var lead = leader()
+    if (lead !== root) {
+      lead.refreshHeadset()
+      return
+    }
+    if (helper === "" || proc.running) return
     proc.running = true
   }
 
@@ -146,57 +199,164 @@ BarWidget {
     return "in use"
   }
 
+  readonly property bool headsetDone: headsetFull && headsetPercent >= 95
+  readonly property string headsetState: {
+    if (headsetDone) return "full"
+    if (headsetCharging) return "charging"
+    if (headsetPercent <= lowPercent) return "charge it"
+    if (headsetWired) return "on cable"
+    return "in use"
+  }
+  readonly property string headsetName: headsetWired ? "HS80 (USB cable)" : "HS80"
+
+  readonly property bool mouseLow: percent >= 0 && percent <= lowPercent && !charging
+  readonly property bool headsetLow: headsetPercent >= 0 && headsetPercent <= lowPercent
+    && !headsetCharging && !headsetDone
+  readonly property bool low: mouseLow || headsetLow
+
+  function chip(glyph, pct, onCharger) {
+    if (vertical) return String(pct)
+    return glyph + " " + pct + "%" + (onCharger ? chargeGlyph : "")
+  }
+
   readonly property string label: {
     var parts = []
     if (percent >= 0)
-      parts.push(vertical ? String(percent) : mouseGlyph + " " + percent + "%")
+      parts.push(chip(mouseGlyph, percent, charging))
     if (headsetPercent >= 0)
-      parts.push(vertical ? String(headsetPercent) : headsetGlyph + " " + headsetPercent + "%")
+      parts.push(chip(headsetGlyph, headsetPercent, headsetCharging || headsetDone))
+    else if (headsetNote === "noaccess")
+      parts.push(vertical ? "?" : headsetGlyph + " ?")
     return vertical ? parts.join("\n") : parts.join("  ")
   }
 
+  readonly property string mouseName: plain(charge.model, 48) || "Mouse"
+
   readonly property string tip: {
     var lines = []
-    if (percent >= 0) {
-      var name = plain(charge.model, 48)
-      if (!name) name = "Mouse"
-      lines.push(name + "  " + percent + "%  " + stateWord(charge.state, percent, charging))
-    }
-    if (headsetPercent >= 0) {
-      var headsetState = "in use"
-      if (headsetFull && headsetPercent >= 95) headsetState = "full"
-      else if (headsetCharging) headsetState = "charging"
-      else if (headsetPercent <= lowPercent) headsetState = "charge it"
-      lines.push("HS80  " + headsetPercent + "%  " + headsetState)
-    }
+    if (percent >= 0)
+      lines.push(mouseName + "  " + percent + "%  " + stateWord(charge.state, percent, charging))
+    if (headsetPercent >= 0)
+      lines.push(headsetName + "  " + headsetPercent + "%  " + headsetState)
+    else if (headsetNote === "noaccess")
+      lines.push("HS80 plugged in but not readable. Run setup-battery.sh once.")
     return lines.join("\n")
   }
 
-  readonly property bool low: (
-    percent >= 0 && percent <= lowPercent && !charging
-  ) || (
-    headsetPercent >= 0 && headsetPercent <= lowPercent && !headsetCharging && !(headsetFull && headsetPercent >= 95)
-  )
+  // One entry per device for the panel, live or last seen.
+  readonly property var devices: {
+    var out = []
+    if (percent >= 0) {
+      out.push({
+        glyph: mouseGlyph, name: mouseName, percent: percent,
+        status: stateWord(charge.state, percent, charging),
+        low: mouseLow, charging: charging
+      })
+    } else if (mouseLastModel !== "") {
+      out.push({
+        glyph: mouseGlyph, name: plain(mouseLastModel, 48) || "Mouse", percent: -1,
+        status: "Off or asleep" + (mouseLast >= 0 ? ", last seen at " + mouseLast + "%" : ""),
+        low: false, charging: false
+      })
+    }
+    if (headsetPercent >= 0) {
+      out.push({
+        glyph: headsetGlyph, name: headsetName, percent: headsetPercent,
+        status: headsetState, low: headsetLow, charging: headsetCharging || headsetDone
+      })
+    } else if (headsetNote === "noaccess") {
+      out.push({
+        glyph: headsetGlyph, name: "HS80", percent: -1,
+        status: "Plugged in but not readable. Run setup-battery.sh once to allow it.",
+        low: false, charging: false
+      })
+    } else if (headsetNote === "off") {
+      out.push({
+        glyph: headsetGlyph, name: "HS80", percent: -1,
+        status: "Off or out of range" + (headsetLast >= 0 ? ", last seen at " + headsetLast + "%" : ""),
+        low: false, charging: false
+      })
+    }
+    return out
+  }
+
+  // One notification each time a device drops to lowPercent off the
+  // charger. It re-arms once the device charges or climbs 5% above.
+  function trackLow(isMouse) {
+    var pct = isMouse ? percent : headsetPercent
+    if (pct < 0) return
+    var onCharger = isMouse ? charging : (headsetCharging || headsetDone)
+    var warned = isMouse ? mouseWarned : headsetWarned
+    if (onCharger || pct > lowPercent + 5) {
+      warned = false
+    } else if (pct <= lowPercent && !warned) {
+      warned = true
+      if (notifyLow && isLeader()) sendLowNotice(isMouse, pct)
+    }
+    if (isMouse) mouseWarned = warned
+    else headsetWarned = warned
+  }
+
+  function sendLowNotice(isMouse, pct) {
+    Quickshell.execDetached([
+      "/usr/bin/omarchy-notification-send",
+      "-g", isMouse ? mouseGlyph : headsetGlyph,
+      "-u", "normal",
+      isMouse ? "Mouse battery low" : "Headset battery low",
+      "At " + Math.round(pct) + "%. Time to put it on the charger."
+    ])
+  }
+
+  onPercentChanged: {
+    if (percent >= 0) {
+      mouseLast = percent
+      mouseLastModel = String(charge.model || "Mouse")
+    }
+    trackLow(true)
+  }
+  onChargingChanged: trackLow(true)
+  onHeadsetPercentChanged: trackLow(false)
+  onHeadsetChargingChanged: trackLow(false)
+  onHeadsetFullChanged: trackLow(false)
+  onLowPercentChanged: {
+    trackLow(true)
+    trackLow(false)
+  }
 
   visible: label !== ""
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
-  function refreshDpi() {
-    if (dpiProc.running) return
-    dpiProc.command = ["/usr/bin/python3", "-I", "-S", root.dpiHelper]
+  // All DPI traffic goes through the leader. A set or onboard request that
+  // arrives mid-run waits for the next run; a plain refresh does not.
+  function runDpi(args) {
+    var lead = leader()
+    if (lead !== root) {
+      lead.runDpi(args)
+      return
+    }
+    if (dpiProc.running) {
+      if (args.length) pendingDpiArgs = args
+      return
+    }
+    dpiProc.command = ["/usr/bin/python3", "-I", "-S", root.dpiHelper].concat(args)
+    dpiBusy = true
+    publishDpi()
     dpiProc.running = true
+  }
+
+  function refreshDpi() {
+    runDpi([])
   }
 
   function setDpi(value) {
     var n = Math.round(Number(value))
     if (!isFinite(n) || n < 50 || n > 44000) return
-    if (dpiProc.running) {
-      pendingDpi = n
-      return
-    }
-    dpiProc.command = ["/usr/bin/python3", "-I", "-S", root.dpiHelper, "set", String(n)]
-    dpiProc.running = true
+    runDpi(["set", String(n)])
+  }
+
+  function restoreOnboard() {
+    runDpi(["onboard"])
   }
 
   // Bar.findPanelWidget needs open/close/opened on this root; the popup
@@ -234,8 +394,12 @@ BarWidget {
   }
 
   Component.onCompleted: {
-    refreshHeadset()
-    refreshDpi()
+    // Siblings may not be registered yet; settle leadership first.
+    Qt.callLater(function() {
+      if (!root.isLeader()) return
+      root.refreshHeadset()
+      root.refreshDpi()
+    })
   }
   Component.onDestruction: {
     if (proc.running) proc.signal(15)
@@ -255,18 +419,25 @@ BarWidget {
         return
       }
       dpiStallTimer.stop()
-      if (root.pendingDpi > 0) {
-        var n = root.pendingDpi
-        root.pendingDpi = -1
-        root.setDpi(n)
+      root.dpiBusy = false
+      root.publishDpi()
+      if (root.pendingDpiArgs) {
+        var args = root.pendingDpiArgs
+        root.pendingDpiArgs = null
+        root.runDpi(args)
       }
     }
     onExited: function(exitCode) {
       if (exitCode === 0) return
       root.dpi = -1
-      root.dpiNote = exitCode === 2
-        ? "No access to the Logitech receiver. Run setup-battery.sh once."
-        : "Mouse not answering. Wake it and reopen."
+      root.dpiOnboard = -1
+      if (exitCode === 2)
+        root.dpiNote = "No access to the Logitech receiver. Run setup-battery.sh once."
+      else if (exitCode === 3)
+        root.dpiNote = "Mouse is off or asleep. Move it, then reopen this."
+      else
+        root.dpiNote = "No Logitech mouse with adjustable DPI answered."
+      root.publishDpi()
     }
     stdout: SplitParser {
       onRead: function(line) {
@@ -284,15 +455,17 @@ BarWidget {
         var hi = Math.round(Number(data.max))
         root.dpiMin = isFinite(lo) && lo > 0 ? lo : 0
         root.dpiMax = isFinite(hi) && hi >= root.dpiMin ? hi : 0
+        root.dpiOnboard = data.onboard === true ? 1 : (data.onboard === false ? 0 : -1)
         root.dpi = n
         root.dpiNote = ""
+        root.publishDpi()
       }
     }
   }
 
   Timer {
     id: dpiStallTimer
-    interval: 4000
+    interval: 8000
     onTriggered: dpiProc.signal(15)
   }
 
@@ -312,15 +485,18 @@ BarWidget {
       if (exitCode === 0) return
       root.headsetMisses += 1
       if (root.headsetMisses >= 3) {
+        if (root.headsetPercent >= 0) root.headsetLast = root.headsetPercent
         root.headsetPercent = -1
         root.headsetCharging = false
         root.headsetFull = false
+        root.headsetWired = false
       }
+      root.headsetNote = exitCode === 2 ? "noaccess" : (exitCode === 3 ? "off" : "")
       root.publishHeadset()
     }
     stdout: SplitParser {
       onRead: function(line) {
-        if (!line || line.length > 80) return
+        if (!line || line.length > 120) return
         var data
         try {
           data = JSON.parse(line)
@@ -332,10 +508,13 @@ BarWidget {
         if (!isFinite(pct)) return
         pct = Math.round(pct)
         if (pct < 0 || pct > 100) return
-        root.headsetPercent = pct
         root.headsetCharging = data.charging === true
         root.headsetFull = data.full === true
+        root.headsetWired = data.wired === true
+        root.headsetPercent = pct
+        root.headsetLast = pct
         root.headsetMisses = 0
+        root.headsetNote = ""
         root.publishHeadset()
       }
     }
@@ -343,7 +522,7 @@ BarWidget {
 
   Timer {
     id: stallTimer
-    interval: 4000
+    interval: 6000
     onTriggered: proc.signal(15)
   }
 
@@ -351,7 +530,7 @@ BarWidget {
     interval: 30000
     running: true
     repeat: true
-    onTriggered: root.refreshHeadset()
+    onTriggered: if (root.isLeader()) root.refreshHeadset()
   }
 
   WidgetButton {
