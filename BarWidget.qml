@@ -128,6 +128,7 @@ BarWidget {
       done: d.state === "full" || (Logic.onCharger(d.state) && d.percent >= 100),
       name: d.model || fallbackName,
       note: estimated ? "charging (estimated)" : (d.state === "pending" ? "waiting to charge" : ""),
+      estimated: estimated,
       empty: d.state === "empty"
     }
   }
@@ -268,7 +269,7 @@ BarWidget {
     var st = alertState[slotId] || { warned: false, filling: false }
     var pct = now ? now.percent : -1
     var onCharger = now ? (now.charging || now.done) : false
-    var low = Logic.trackLow(st.warned, pct, onCharger, lowPercent)
+    var low = Logic.trackLow(st.warned, pct, Logic.confirmedCharger(now), lowPercent)
     var full = Logic.trackFull(st.filling, pct, onCharger, now ? now.done : false)
     var next = {}
     for (var k in alertState) next[k] = alertState[k]

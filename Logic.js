@@ -196,6 +196,15 @@ function headsetPollMs(misses, state) {
   return 120000
 }
 
+// Whether a slot's reading proves a charger. A charge that is only
+// estimated from a rising level does not: a mouse at the threshold whose
+// level wobbles up two points and back would re-arm the low alert and fire
+// it again. A real charge still re-arms it by climbing 5 above `low`.
+function confirmedCharger(now) {
+  if (!now) return false
+  return now.done === true || (now.charging === true && now.estimated !== true)
+}
+
 // One low alert per discharge: it fires when the charge reaches `low` off
 // the charger, and re-arms once the device charges or climbs 5 above.
 function trackLow(warned, pct, charging, low) {

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "auxxed.mouse-battery",
   "name": "Mouse & headset battery",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "author": "Auxxed",
   "description": "Bar label for the wireless mouse, headset and game controller batteries, so it is obvious when to put them on the charger",
   "kinds": [

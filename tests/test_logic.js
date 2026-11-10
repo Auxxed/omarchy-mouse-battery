@@ -126,6 +126,41 @@ test("one low alert per discharge, re-armed by charging or +5", () => {
   assert.strictEqual(s.warned, true)
 })
 
+test("a level that wobbles at the threshold never repeats the low alert", () => {
+  // A mouse reporting no charge state sits at 19%, reads 21% after a nap
+  // (which the widget takes for an estimated charge), then 19% again.
+  let s = { warned: false }
+  let history = []
+  let t = 0
+  const read = pct => {
+    history = L.rememberReading(history, pct, t += 60000)
+    const estimated = L.risingCharge(history, pct)
+    const now = { percent: pct, charging: estimated, done: false, estimated: estimated }
+    const r = L.trackLow(s.warned, pct, L.confirmedCharger(now), 20)
+    s = r
+    return { notify: r.notify, estimated: estimated }
+  }
+  assert.strictEqual(read(19).notify, true)
+  const bounce = read(21)
+  assert.strictEqual(bounce.estimated, true) // the wobble does read as charging
+  assert.strictEqual(bounce.notify, false)
+  assert.strictEqual(read(19).notify, false) // and still only one alert
+  assert.strictEqual(read(21).notify, false)
+  assert.strictEqual(read(19).notify, false)
+  // A real charge re-arms it by passing low + 5, estimated or not.
+  assert.strictEqual(read(27).notify, false)
+  t += 30 * 60000 // the rise ages out of the estimate
+  assert.strictEqual(read(20).notify, true)
+})
+
+test("only a reported charger or a full device counts as on the charger", () => {
+  assert.strictEqual(L.confirmedCharger(null), false)
+  assert.strictEqual(L.confirmedCharger({ charging: true, done: false }), true)
+  assert.strictEqual(L.confirmedCharger({ charging: true, done: false, estimated: true }), false)
+  assert.strictEqual(L.confirmedCharger({ charging: false, done: true, estimated: true }), true)
+  assert.strictEqual(L.confirmedCharger({ charging: false, done: false }), false)
+})
+
 test("charged alert only after it was seen charging below full", () => {
   let s = { filling: false }
   const step = (pct, charging, done) => { const r = L.trackFull(s.filling, pct, charging, done); s = r; return r.notify }
