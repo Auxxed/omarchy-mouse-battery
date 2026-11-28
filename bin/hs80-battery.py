@@ -22,6 +22,8 @@ import select
 import sys
 import time
 
+sys.dont_write_bytecode = True
+
 VID = 0x1B1C
 RECEIVER = 0x0A6B
 WIRED = (0x0A69, 0x0A6A)

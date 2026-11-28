@@ -26,6 +26,8 @@ import select
 import sys
 import time
 
+sys.dont_write_bytecode = True
+
 VID = 0x28DE
 PIDS = (0x1302, 0x1304)  # the controller on its cable, the wireless puck
 REPORT_ID = 0x43

@@ -387,14 +387,17 @@ BarWidget {
     lead.setupWatchRunning = true
   }
 
+  property bool stopping: false
   property int setupPolls: 0
   property bool setupWatchRunning: false
 
   Timer {
+    id: setupWatchTimer
     interval: 5000
     repeat: true
     running: root.setupWatchRunning
     onTriggered: {
+      if (!root || root.stopping) return
       root.setupPolls += 1
       if (!root.needsAccess || root.setupPolls > 36) {
         root.setupWatchRunning = false
@@ -469,21 +472,28 @@ BarWidget {
     source: Qt.resolvedUrl("DpiPanel.qml")
     visible: false
     onLoaded: {
+      if (!root) return
       root.injectPanel()
-      Qt.callLater(root.injectPanel)
+      Qt.callLater(function() { if (root) root.injectPanel() })
     }
   }
 
   Component.onCompleted: {
     // Siblings may not be registered yet; settle leadership first.
     Qt.callLater(function() {
-      if (!root.isLeader()) return
+      if (!root || root.stopping || !root.isLeader()) return
       root.refreshHeadset()
       root.refreshDpi()
       root.refreshController()
     })
   }
   Component.onDestruction: {
+    stopping = true
+    setupWatchTimer.stop()
+    dpiStallTimer.stop()
+    stallTimer.stop()
+    headsetPollTimer.stop()
+    controllerPollTimer.stop()
     if (proc.running) proc.signal(15)
     if (hcProc.running) hcProc.signal(15)
     if (scProc.running) scProc.signal(15)
@@ -500,12 +510,14 @@ BarWidget {
       "LANG": "C.UTF-8"
     })
     onRunningChanged: {
+      if (!root) return
       if (running) {
         dpiStallTimer.restart()
         return
       }
       dpiStallTimer.stop()
       root.dpiBusy = false
+      if (root.stopping) return
       root.publishDpi()
       if (root.pendingDpiArgs) {
         var args = root.pendingDpiArgs
@@ -514,7 +526,7 @@ BarWidget {
       }
     }
     onExited: function(exitCode) {
-      if (exitCode === 0) return
+      if (!root || root.stopping || exitCode === 0) return
       root.dpi = -1
       root.dpiOnboard = -1
       root.dpiState = Logic.readerState(exitCode)
@@ -522,6 +534,7 @@ BarWidget {
     }
     stdout: SplitParser {
       onRead: function(line) {
+        if (!root || root.stopping) return
         var reading = Logic.parseDpi(line)
         if (!reading) return
         root.dpiMin = reading.min
@@ -537,7 +550,7 @@ BarWidget {
   Timer {
     id: dpiStallTimer
     interval: 8000
-    onTriggered: dpiProc.signal(15)
+    onTriggered: if (dpiProc && dpiProc.running) dpiProc.signal(15)
   }
 
   // Corsair HS80. With no Corsair receiver or cable at all, HeadsetControl
@@ -551,11 +564,12 @@ BarWidget {
       "LANG": "C.UTF-8"
     })
     onRunningChanged: {
+      if (!root) return
       if (running) stallTimer.restart()
       else stallTimer.stop()
     }
     onExited: function(exitCode) {
-      if (exitCode === 0) return
+      if (!root || root.stopping || exitCode === 0) return
       var misses = root.hs.misses + 1
       var state = Logic.readerState(exitCode)
       // A reading survives two misses, so one dropped answer never blanks it.
@@ -573,6 +587,7 @@ BarWidget {
     }
     stdout: SplitParser {
       onRead: function(line) {
+        if (!root || root.stopping) return
         var reading = Logic.parseHeadset(line)
         if (!reading) return
         root.hs = { percent: reading.percent, charging: reading.charging, full: reading.full,
@@ -586,7 +601,7 @@ BarWidget {
   Timer {
     id: stallTimer
     interval: 6000
-    onTriggered: proc.signal(15)
+    onTriggered: if (proc && proc.running) proc.signal(15)
   }
 
   Process {
@@ -598,12 +613,13 @@ BarWidget {
       "LANG": "C.UTF-8"
     })
     onExited: function(exitCode) {
-      if (exitCode === 0) return
+      if (!root || root.stopping || exitCode === 0) return
       root.hc = { percent: -1, charging: false, name: "", state: Logic.readerState(exitCode) }
       root.publish()
     }
     stdout: SplitParser {
       onRead: function(line) {
+        if (!root || root.stopping) return
         var reading = Logic.parseHeadsetControl(line)
         if (!reading) return
         root.hc = { percent: reading.percent, charging: reading.charging, name: reading.name, state: "" }
@@ -613,10 +629,11 @@ BarWidget {
   }
 
   Timer {
+    id: headsetPollTimer
     interval: Logic.headsetPollMs(root.hs.misses, root.hs.state)
     running: true
     repeat: true
-    onTriggered: if (root.isLeader()) root.refreshHeadset()
+    onTriggered: if (root && !root.stopping && root.isLeader()) root.refreshHeadset()
   }
 
   // Steam Controller: a passive, read-only listen for its battery report.
@@ -629,7 +646,7 @@ BarWidget {
       "LANG": "C.UTF-8"
     })
     onExited: function(exitCode) {
-      if (exitCode === 0) return
+      if (!root || root.stopping || exitCode === 0) return
       var misses = root.sc.misses + 1
       var state = Logic.readerState(exitCode)
       root.sc = misses >= 3
@@ -641,6 +658,7 @@ BarWidget {
     }
     stdout: SplitParser {
       onRead: function(line) {
+        if (!root || root.stopping) return
         var reading = Logic.parseController(line)
         if (!reading) return
         root.sc = { percent: reading.percent, charging: reading.charging, full: reading.full,
@@ -651,10 +669,11 @@ BarWidget {
   }
 
   Timer {
+    id: controllerPollTimer
     interval: Logic.controllerPollMs(root.sc.misses, root.sc.state)
     running: true
     repeat: true
-    onTriggered: if (root.isLeader()) root.refreshController()
+    onTriggered: if (root && !root.stopping && root.isLeader()) root.refreshController()
   }
 
   WidgetButton {

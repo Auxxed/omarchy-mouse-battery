@@ -26,6 +26,8 @@ import select
 import sys
 import time
 
+sys.dont_write_bytecode = True
+
 VID = 0x046D
 RECEIVERS = (0xC539, 0xC53A, 0xC53F, 0xC547, 0xC54D)
 USAGE_PAGE = b"\x06\x00\xff"

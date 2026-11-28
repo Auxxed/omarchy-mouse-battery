@@ -23,6 +23,8 @@ import subprocess
 import sys
 import time
 
+sys.dont_write_bytecode = True
+
 HEADSETCONTROL = "/usr/bin/headsetcontrol"
 TIMEOUT = 6.0
 MAX_OUTPUT = 65536

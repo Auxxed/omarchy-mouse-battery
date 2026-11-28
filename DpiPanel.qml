@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Left-click popup: one row per device with a charge bar, then the mouse
@@ -13,7 +14,7 @@ Panel {
   property var anchorItem: null
   property var hostWidget: null
   readonly property var barIdentity: hostWidget || root
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color dimmed: Util.alpha(foreground, 0.6)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property bool canOpen: bar !== null && anchorItem !== null
@@ -138,7 +139,7 @@ Panel {
             id: row
             required property var modelData
             readonly property bool live: modelData.percent >= 0
-            readonly property color tone: modelData.low ? Color.urgent : root.foreground
+            readonly property color tone: modelData.low ? Commons.Color.urgent : root.foreground
             width: content.width
             spacing: Style.space(4)
 
@@ -184,7 +185,7 @@ Panel {
                 width: parent.width * Math.max(0, Math.min(100, row.modelData.percent)) / 100
                 height: parent.height
                 radius: parent.radius
-                color: row.modelData.charging && !row.modelData.low ? Color.accent : row.tone
+                color: row.modelData.charging && !row.modelData.low ? Commons.Color.accent : row.tone
               }
             }
 
@@ -192,7 +193,7 @@ Panel {
               width: parent.width
               textFormat: Text.PlainText
               text: row.modelData.status
-              color: row.modelData.low ? Color.urgent : root.dimmed
+              color: row.modelData.low ? Commons.Color.urgent : root.dimmed
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               wrapMode: Text.Wrap
