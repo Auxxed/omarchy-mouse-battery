@@ -236,4 +236,12 @@ test("controller polling", () => {
   assert.strictEqual(L.controllerPollMs(3, "none"), 300000)
 })
 
+test("parseAccel accepts flat and adaptive only", () => {
+  assert.strictEqual(L.parseAccel("flat\n"), "flat")
+  assert.strictEqual(L.parseAccel(" ADAPTIVE "), "adaptive")
+  assert.strictEqual(L.parseAccel("custom"), "")
+  assert.strictEqual(L.parseAccel(""), "")
+  assert.strictEqual(L.parseAccel(null), "")
+})
+
 console.log(passed + " passed")

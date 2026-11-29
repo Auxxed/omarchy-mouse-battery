@@ -35,10 +35,17 @@ BarWidget {
   }
   readonly property string helper: pluginDir + "/bin/hs80-battery.py"
   readonly property string dpiHelper: pluginDir + "/bin/logi-dpi.py"
+  readonly property string accelHelper: pluginDir + "/bin/mouse-accel.py"
   readonly property string controllerHelper: pluginDir + "/bin/steam-controller-battery.py"
   readonly property string headsetControlHelper: pluginDir + "/bin/headsetcontrol-battery.py"
   readonly property string setupScript: pluginDir + "/setup-battery.sh"
   readonly property bool canRunSetup: Logic.safeScriptPath(setupScript)
+
+  // Hyprland pointer acceleration profile ("flat" or "adaptive"), synced
+  // across monitors and persisted in ~/.config/hypr/input.lua.
+  property string accelProfile: ""
+  property bool accelBusy: false
+  property var pendingAccelArgs: null
 
   // DPI state from logi-dpi.py. dpiMin/dpiMax come from the mouse itself so
   // presets outside its range never reach the dropdown. dpiOnboard is 1 on
@@ -339,6 +346,14 @@ BarWidget {
     }
   }
 
+  function publishAccel() {
+    var items = siblings()
+    for (var i = 0; i < items.length; i++) {
+      items[i].accelProfile = accelProfile
+      items[i].accelBusy = accelBusy
+    }
+  }
+
   function refreshHeadset() {
     var lead = leader()
     if (lead !== root) {
@@ -443,6 +458,35 @@ BarWidget {
     runDpi(["onboard"])
   }
 
+  function runAccel(args) {
+    var lead = leader()
+    if (lead !== root) {
+      lead.runAccel(args)
+      return
+    }
+    if (accelProc.running) {
+      if (args.length) pendingAccelArgs = args
+      return
+    }
+    accelProc.command = ["/usr/bin/python3", "-I", "-S", root.accelHelper].concat(args)
+    accelBusy = true
+    publishAccel()
+    accelProc.running = true
+  }
+
+  function refreshAccel() {
+    runAccel([])
+  }
+
+  function setAccel(mode) {
+    if (mode !== "flat" && mode !== "adaptive") return
+    runAccel(["set", mode])
+  }
+
+  function toggleAccel() {
+    setAccel(accelProfile === "adaptive" ? "flat" : "adaptive")
+  }
+
   // The popup coordinator tracks this widget, not the nested panel, so
   // open/close/opened live on this root.
   property var panelItem: null
@@ -484,6 +528,7 @@ BarWidget {
       if (!root || root.stopping || !root.isLeader()) return
       root.refreshHeadset()
       root.refreshDpi()
+      root.refreshAccel()
       root.refreshController()
     })
   }
@@ -491,6 +536,7 @@ BarWidget {
     stopping = true
     setupWatchTimer.stop()
     dpiStallTimer.stop()
+    accelStallTimer.stop()
     stallTimer.stop()
     headsetPollTimer.stop()
     controllerPollTimer.stop()
@@ -498,6 +544,7 @@ BarWidget {
     if (hcProc.running) hcProc.signal(15)
     if (scProc.running) scProc.signal(15)
     if (dpiProc.running) dpiProc.signal(15)
+    if (accelProc.running) accelProc.signal(15)
   }
 
   // ------------------------------------------------------------------ readers
@@ -551,6 +598,41 @@ BarWidget {
     id: dpiStallTimer
     interval: 8000
     onTriggered: if (dpiProc && dpiProc.running) dpiProc.signal(15)
+  }
+
+  Process {
+    id: accelProc
+    onRunningChanged: {
+      if (!root) return
+      if (running) {
+        accelStallTimer.restart()
+        return
+      }
+      accelStallTimer.stop()
+      root.accelBusy = false
+      if (root.stopping) return
+      root.publishAccel()
+      if (root.pendingAccelArgs) {
+        var args = root.pendingAccelArgs
+        root.pendingAccelArgs = null
+        root.runAccel(args)
+      }
+    }
+    stdout: SplitParser {
+      onRead: function(line) {
+        if (!root || root.stopping) return
+        var profile = Logic.parseAccel(line)
+        if (profile === "") return
+        root.accelProfile = profile
+        root.publishAccel()
+      }
+    }
+  }
+
+  Timer {
+    id: accelStallTimer
+    interval: 4000
+    onTriggered: if (accelProc && accelProc.running) accelProc.signal(15)
   }
 
   // Corsair HS80. With no Corsair receiver or cable at all, HeadsetControl

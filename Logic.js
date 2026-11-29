@@ -233,3 +233,8 @@ function chip(glyph, pct, charging, vertical, chargeGlyph) {
 function safeScriptPath(path) {
   return typeof path === "string" && /^\/[A-Za-z0-9._\/-]+$/.test(path) && path.indexOf("..") < 0
 }
+
+function parseAccel(line) {
+  var v = String(line || "").replace(/^\s+|\s+$/g, "").toLowerCase()
+  return v === "flat" || v === "adaptive" ? v : ""
+}

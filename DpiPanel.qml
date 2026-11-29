@@ -31,6 +31,10 @@ Panel {
   readonly property bool showDpi: dpiState === "ready"
   readonly property bool hasDpiMouse: dpiState === "ready" || dpiState === "off"
   readonly property string dpiNote: dpiBusy ? "Talking to the mouse\u2026" : ""
+  readonly property string accelProfile: hostWidget ? hostWidget.accelProfile : ""
+  readonly property bool accelKnown: accelProfile === "flat" || accelProfile === "adaptive"
+  readonly property bool accelOn: accelProfile === "adaptive"
+  readonly property bool accelBusy: hostWidget ? hostWidget.accelBusy === true : false
   readonly property bool needsAccess: hostWidget ? hostWidget.needsAccess === true : false
   readonly property bool waitingForAccess: hostWidget ? hostWidget.setupWatchRunning === true : false
   property bool showSettings: false
@@ -72,6 +76,7 @@ Panel {
     if (!canOpen) return
     if (hostWidget) {
       hostWidget.refreshDpi()
+      hostWidget.refreshAccel()
       hostWidget.refreshHeadset()
       hostWidget.refreshController()
     }
@@ -225,7 +230,7 @@ Panel {
           wrapMode: Text.Wrap
         }
 
-        PanelSeparator { width: parent.width; foreground: root.foreground; visible: root.showDpi }
+        PanelSeparator { width: parent.width; foreground: root.foreground; visible: root.showDpi || root.accelKnown }
 
         Dropdown {
           id: dpiDropdown
@@ -272,6 +277,19 @@ Panel {
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           wrapMode: Text.Wrap
+        }
+
+        Toggle {
+          width: parent.width
+          visible: root.accelKnown
+          enabled: !root.accelBusy
+          opacity: enabled ? 1 : 0.5
+          label: "Mouse acceleration"
+          description: root.accelOn ? "Adaptive (faster moves go farther)" : "Off (flat 1:1 pointer movement)"
+          checked: root.accelOn
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          onClicked: if (root.hostWidget) root.hostWidget.toggleAccel()
         }
 
         PanelSeparator { width: parent.width; foreground: root.foreground }

@@ -586,5 +586,43 @@ class HeadsetControlTests(unittest.TestCase):
             hsc.HEADSETCONTROL = old
 
 
+class MouseAccel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load("mouse_accel", "mouse-accel.py")
+
+    def test_normalize_mode(self):
+        self.assertEqual(self.mod.normalize_mode("flat"), "flat")
+        self.assertEqual(self.mod.normalize_mode("FLAT\n"), "flat")
+        self.assertEqual(self.mod.normalize_mode("adaptive"), "adaptive")
+        self.assertEqual(self.mod.normalize_mode(""), "adaptive")
+
+    def test_update_input_lua_replaces_existing_line(self):
+        src = 'hl.config({\n  input = {\n    kb_options = "compose:caps",\n    accel_profile = "flat",\n  },\n})\n-- accel_profile = "flat"\n'
+        out = self.mod.update_input_lua(src, "adaptive")
+        self.assertIn('    accel_profile = "adaptive",', out)
+        self.assertIn('-- accel_profile = "flat"', out)
+
+    def test_update_input_lua_inserts_into_input_block_or_appends(self):
+        with_block = 'hl.config({\n  input = {\n    kb_options = "compose:caps",\n  },\n})\n'
+        out = self.mod.update_input_lua(with_block, "flat")
+        self.assertIn('    accel_profile = "flat",', out)
+        empty = '-- comment only\n'
+        out2 = self.mod.update_input_lua(empty, "flat")
+        self.assertIn('accel_profile = "flat",', out2)
+        self.assertIn('hl.config({', out2)
+
+    def test_persist_profile_writes_atomically_and_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = pathlib.Path(tmp) / "input.lua"
+            cfg.write_text('hl.config({\n  input = {\n    accel_profile = "flat",\n  },\n})\n')
+            self.mod.persist_profile(cfg, "adaptive")
+            self.assertIn('accel_profile = "adaptive"', cfg.read_text())
+            link = pathlib.Path(tmp) / "link.lua"
+            link.symlink_to(cfg)
+            with self.assertRaises(RuntimeError):
+                self.mod.persist_profile(link, "flat")
+
+
 if __name__ == "__main__":
     unittest.main()
