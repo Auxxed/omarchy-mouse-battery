@@ -1,4 +1,26 @@
-# Mouse & headset battery
+# Mouse & Headset Battery (plus Logitech DPI) for Linux
+
+**Monitor wireless mice, Corsair HS80, HeadsetControl headsets, and game controllers — and change Logitech Lightspeed DPI natively on Linux without G Hub or iCUE.**
+
+Website: **https://auxxed.github.io/omarchy-mouse-battery/**
+
+Works on **any Linux desktop** via the standalone `bin/mouse-battery` CLI & Waybar JSON helper (pure Python stdlib, zero pip packages), AND as a full interactive bar widget & DPI panel for [Omarchy](https://omarchy.org/).
+
+### Standalone Linux / Waybar Quick Start
+
+```bash
+git clone https://github.com/Auxxed/omarchy-mouse-battery.git
+cd omarchy-mouse-battery
+sudo ./install-udev.sh              # one-time udev rules for HS80 & Logitech HID++
+
+./bin/mouse-battery                 # battery table for all detected peripherals
+./bin/mouse-battery --waybar        # Waybar JSON {text, tooltip, class}
+./bin/mouse-battery --json          # machine-readable JSON
+./bin/mouse-battery --dpi           # read current Logitech Lightspeed DPI
+./bin/mouse-battery --dpi 1600      # set DPI live (or: --dpi onboard)
+```
+
+---
 
 An Omarchy bar widget that shows the charge of your wireless mouse, headset
 and game controller, so it is obvious when one needs the charger.

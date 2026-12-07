@@ -1,0 +1,175 @@
+#!/usr/bin/python3 -I
+"""Standalone Linux CLI & Waybar module for wireless mouse, headset, controller
+battery monitoring and Logitech Lightspeed DPI control (zero G Hub / iCUE).
+
+Usage:
+  mouse-battery [--status | --json | --waybar]
+  mouse-battery --dpi                 read current Logitech Lightspeed DPI
+  mouse-battery --dpi <VALUE>         set Logitech Lightspeed DPI (e.g. 1600)
+  mouse-battery --dpi onboard         hand DPI back to onboard mouse profile
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+BIN_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def run_helper(script: str, args: list[str] | None = None, timeout: int = 8) -> tuple[int, str]:
+    path = os.path.join(BIN_DIR, script)
+    if not os.path.isfile(path):
+        return 1, ""
+    cmd = ["/usr/bin/python3", "-I", "-S", path] + (args or [])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return res.returncode, res.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+
+def read_upower() -> list[dict]:
+    upower = shutil.which("upower")
+    if not upower:
+        return []
+    try:
+        devs = subprocess.run([upower, "-e"], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for path in devs.stdout.splitlines():
+        path = path.strip()
+        if not path or not any(k in path.lower() for k in ("mouse", "headset", "headphone", "gaming", "hidpp", "battery_hid")):
+            continue
+        try:
+            info = subprocess.run([upower, "-i", path], capture_output=True, text=True, timeout=5, check=False).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        pct_m = re.search(r"percentage:\s*(\d+)%", info)
+        if not pct_m:
+            continue
+        model_m = re.search(r"model:\s*(.+)", info)
+        state_m = re.search(r"state:\s*(.+)", info)
+        low = path.lower()
+        kind = "headset" if ("headset" in low or "headphone" in low) else ("controller" if "gaming" in low else "mouse")
+        state = state_m.group(1).strip().lower() if state_m else ""
+        out.append({
+            "kind": kind,
+            "name": model_m.group(1).strip() if model_m else os.path.basename(path),
+            "percent": int(pct_m.group(1)),
+            "charging": state in ("charging", "fully-charged"),
+            "source": "upower",
+        })
+    return out
+
+
+def collect_devices() -> list[dict]:
+    devices = read_upower()
+    # Corsair HS80 direct Bragi HID reader
+    rc, out = run_helper("hs80-battery.py")
+    if rc == 0 and out:
+        try:
+            d = json.loads(out)
+            devices.append({
+                "kind": "headset",
+                "name": "Corsair HS80",
+                "percent": int(d["percent"]),
+                "charging": bool(d.get("charging")),
+                "source": "hs80",
+            })
+        except (ValueError, KeyError):
+            pass
+    else:
+        rc2, out2 = run_helper("headsetcontrol-battery.py")
+        if rc2 == 0 and out2:
+            try:
+                d = json.loads(out2)
+                devices.append({
+                    "kind": "headset",
+                    "name": str(d.get("name") or "Headset"),
+                    "percent": int(d["percent"]),
+                    "charging": bool(d.get("charging")),
+                    "source": "headsetcontrol",
+                })
+            except (ValueError, KeyError):
+                pass
+    # Steam Controller (2026) passive listener
+    rc3, out3 = run_helper("steam-controller-battery.py", timeout=7)
+    if rc3 == 0 and out3:
+        try:
+            d = json.loads(out3)
+            devices.append({
+                "kind": "controller",
+                "name": "Steam Controller",
+                "percent": int(d["percent"]),
+                "charging": bool(d.get("charging")),
+                "source": "steam-controller",
+            })
+        except (ValueError, KeyError):
+            pass
+    return devices
+
+
+def format_waybar(devices: list[dict], low: int = 20) -> dict:
+    if not devices:
+        return {"text": "Peripherals --", "tooltip": "No wireless peripherals reporting", "class": "idle"}
+    labels = {"mouse": "Mouse", "headset": "Headset", "controller": "Pad"}
+    parts = []
+    tips = []
+    lowest = 100
+    for d in devices:
+        pct = d["percent"]
+        lowest = min(lowest, pct)
+        chg = "+" if d.get("charging") else ""
+        parts.append(f"{labels.get(d['kind'], d['kind'])} {pct}%{chg}")
+        tips.append(f"{d['name']}: {pct}%{' (charging)' if d.get('charging') else ''}")
+    cls = "low" if lowest <= low else "normal"
+    return {"text": "  ".join(parts), "tooltip": "\n".join(tips), "class": cls}
+
+
+def main(argv: list[str]) -> int:
+    if "-h" in argv or "--help" in argv:
+        print(__doc__.strip())
+        return 0
+    if "--dpi" in argv:
+        idx = argv.index("--dpi")
+        val = argv[idx + 1] if idx + 1 < len(argv) else ""
+        if val == "onboard":
+            rc, out = run_helper("logi-dpi.py", ["onboard"])
+        elif val:
+            rc, out = run_helper("logi-dpi.py", ["set", val])
+        else:
+            rc, out = run_helper("logi-dpi.py")
+        if rc == 2:
+            print("Permission denied reading Logitech receiver. Run: sudo ./install-udev.sh", file=sys.stderr)
+            return 2
+        if rc != 0 or not out:
+            print("No supported Logitech Lightspeed mouse detected.", file=sys.stderr)
+            return rc or 1
+        print(out)
+        return 0
+    devices = collect_devices()
+    if "--json" in argv:
+        print(json.dumps(devices, indent=2))
+        return 0
+    if "--waybar" in argv:
+        print(json.dumps(format_waybar(devices), separators=(",", ":")))
+        return 0
+    if not devices:
+        print("No wireless mice, headsets, or controllers currently reporting.")
+        return 0
+    for d in devices:
+        chg = " (charging)" if d.get("charging") else ""
+        print(f"{d['kind']:10s}  {d['percent']:3d}%{chg:11s}  {d['name']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
