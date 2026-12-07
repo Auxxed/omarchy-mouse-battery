@@ -30,6 +30,8 @@ sys.dont_write_bytecode = True
 
 VID = 0x046D
 RECEIVERS = (0xC539, 0xC53A, 0xC53F, 0xC547, 0xC54D)
+_VID_BYTES = f"0000{VID:04X}:".encode("ascii")
+_RECEIVER_BYTES = tuple(f"0000{VID:04X}:0000{pid:04X}".encode("ascii") for pid in RECEIVERS)
 USAGE_PAGE = b"\x06\x00\xff"
 REPORT_SHORT = 0x10
 REPORT_LONG = 0x11
@@ -71,15 +73,18 @@ def candidates():
             continue
         device = os.path.join(root, name, "device")
         try:
-            with open(os.path.join(device, "uevent"), "r", encoding="ascii", errors="replace") as handle:
+            with open(os.path.join(device, "uevent"), "rb") as handle:
                 uevent = handle.read(4096)
-            with open(os.path.join(device, "report_descriptor"), "rb") as handle:
-                descriptor = handle.read(4096)
         except OSError:
             continue
-        if not any(f"0000{VID:04X}:0000{pid:04X}" in uevent for pid in RECEIVERS):
+        if _VID_BYTES not in uevent or not any(tag in uevent for tag in _RECEIVER_BYTES):
             continue
-        if not descriptor.startswith(USAGE_PAGE):
+        try:
+            with open(os.path.join(device, "report_descriptor"), "rb") as handle:
+                descriptor = handle.read(len(USAGE_PAGE))
+        except OSError:
+            continue
+        if descriptor != USAGE_PAGE:
             continue
         yield name
 
@@ -264,7 +269,7 @@ def parse_spans(words):
         step = word & 0x1FFF
         low = spans[-1][1]
         high = words[i + 1]
-        if step and high > low:
+        if step and high > low and (high >> 13) != 0b111:
             if spans[-1][0] == spans[-1][1]:
                 spans.pop()
             spans.append((low, high, step))

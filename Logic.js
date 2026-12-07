@@ -17,9 +17,15 @@ function plain(value, maxLen) {
   return text
 }
 
+function numOrNaN(raw) {
+  if (raw === null || raw === undefined || typeof raw === "boolean") return NaN
+  if (typeof raw === "string" && raw.replace(/^\s+|\s+$/g, "") === "") return NaN
+  return Number(raw)
+}
+
 function lowPercent(raw) {
-  var n = Number(raw)
-  if (raw === null || raw === "" || !isFinite(n)) return LOW_DEFAULT
+  var n = numOrNaN(raw)
+  if (!isFinite(n)) return LOW_DEFAULT
   n = Math.round(n)
   if (n < 1 || n > 99) return LOW_DEFAULT
   return n
@@ -29,7 +35,7 @@ function dpiPresets(raw) {
   var out = []
   if (!raw || typeof raw === "string" || typeof raw.length !== "number") return out
   for (var i = 0; i < raw.length && out.length < 24; i++) {
-    var n = Math.round(Number(raw[i]))
+    var n = Math.round(numOrNaN(raw[i]))
     if (isFinite(n) && n >= DPI_MIN && n <= DPI_MAX && out.indexOf(n) < 0) out.push(n)
   }
   out.sort(function(a, b) { return a - b })
@@ -61,8 +67,8 @@ function lowest(devices, kind) {
   for (var i = 0; devices && i < devices.length; i++) {
     var d = devices[i]
     if (!d || d.kind !== kind || d.present !== true || d.ready === false) continue
-    var raw = Number(d.percentage)
-    if (d.percentage === null || d.percentage === "" || !isFinite(raw) || raw < 0 || raw > 1) continue
+    var raw = numOrNaN(d.percentage)
+    if (!isFinite(raw) || raw < 0 || raw > 1) continue
     // Quickshell hands UPower's level over as a 0-1 fraction (0.74 is 74%),
     // the same scale Omarchy's own battery service multiplies by 100.
     var pct = Math.round(raw * 100)
@@ -95,31 +101,33 @@ function parseJsonLine(line) {
   return data && typeof data === "object" && !Array.isArray(data) ? data : null
 }
 
-// One line from bin/hs80-battery.py.
-function parseHeadset(line) {
+function parseBatteryLine(line) {
   var data = parseJsonLine(line)
   if (!data || typeof data.percent !== "number" || !isFinite(data.percent)) return null
   var pct = Math.round(data.percent)
   if (pct < 0 || pct > 100) return null
-  return { percent: pct, charging: data.charging === true, full: data.full === true, wired: data.wired === true }
+  return { data: data, percent: pct }
+}
+
+// One line from bin/hs80-battery.py.
+function parseHeadset(line) {
+  var p = parseBatteryLine(line)
+  if (!p) return null
+  return { percent: p.percent, charging: p.data.charging === true, full: p.data.full === true, wired: p.data.wired === true }
 }
 
 // One line from bin/steam-controller-battery.py.
 function parseController(line) {
-  var data = parseJsonLine(line)
-  if (!data || typeof data.percent !== "number" || !isFinite(data.percent)) return null
-  var pct = Math.round(data.percent)
-  if (pct < 0 || pct > 100) return null
-  return { percent: pct, charging: data.charging === true, full: data.full === true }
+  var p = parseBatteryLine(line)
+  if (!p) return null
+  return { percent: p.percent, charging: p.data.charging === true, full: p.data.full === true }
 }
 
 // One line from bin/headsetcontrol-battery.py.
 function parseHeadsetControl(line) {
-  var data = parseJsonLine(line)
-  if (!data || typeof data.percent !== "number" || !isFinite(data.percent)) return null
-  var pct = Math.round(data.percent)
-  if (pct < 0 || pct > 100) return null
-  return { percent: pct, charging: data.charging === true, name: plain(data.name, 48) || "Headset" }
+  var p = parseBatteryLine(line)
+  if (!p) return null
+  return { percent: p.percent, charging: p.data.charging === true, name: plain(p.data.name, 48) || "Headset" }
 }
 
 // The first source in priority order that has a reading, or null. Each
@@ -138,8 +146,10 @@ var ESTIMATE_WINDOW_MS = 20 * 60 * 1000
 
 function rememberReading(history, percent, nowMs) {
   var out = []
-  for (var i = 0; history && i < history.length; i++)
-    if (nowMs - history[i].t <= ESTIMATE_WINDOW_MS) out.push(history[i])
+  for (var i = 0; history && i < history.length; i++) {
+    var age = nowMs - history[i].t
+    if (age >= 0 && age <= ESTIMATE_WINDOW_MS) out.push(history[i])
+  }
   if (percent >= 0 && (out.length === 0 || out[out.length - 1].percent !== percent))
     out.push({ t: nowMs, percent: percent })
   return out.slice(-12)
