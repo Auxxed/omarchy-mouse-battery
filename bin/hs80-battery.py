@@ -27,6 +27,8 @@ sys.dont_write_bytecode = True
 VID = 0x1B1C
 RECEIVER = 0x0A6B
 WIRED = (0x0A69, 0x0A6A)
+_VID_BYTES = f"{VID:08X}".encode("ascii")
+_PID_TAGS = tuple((pid == RECEIVER, pid, f"{VID:08X}:{pid:08X}".encode("ascii")) for pid in WIRED + (RECEIVER,))
 USAGE_PAGE = b"\x06\x42\xff"
 PKT = 64
 REPORT_IN = 0x01
@@ -54,18 +56,27 @@ def candidates():
             continue
         device = os.path.join(root, name, "device")
         try:
-            with open(os.path.join(device, "uevent"), "r", encoding="ascii", errors="replace") as handle:
+            with open(os.path.join(device, "uevent"), "rb") as handle:
                 uevent = handle.read(4096)
+        except OSError:
+            continue
+        if _VID_BYTES not in uevent:
+            continue
+        matched = None
+        for is_recv, pid, tag in _PID_TAGS:
+            if tag in uevent:
+                matched = (is_recv, pid)
+                break
+        if matched is None:
+            continue
+        try:
             with open(os.path.join(device, "report_descriptor"), "rb") as handle:
                 descriptor = handle.read(4096)
         except OSError:
             continue
-        if f"{VID:08X}" not in uevent or USAGE_PAGE not in descriptor:
+        if USAGE_PAGE not in descriptor:
             continue
-        for pid in WIRED + (RECEIVER,):
-            if f"{VID:08X}:{pid:08X}" in uevent:
-                found.append((pid == RECEIVER, os.path.join(DEV_DIR, name), pid))
-                break
+        found.append((matched[0], os.path.join(DEV_DIR, name), matched[1]))
     for _receiver, path, pid in sorted(found):
         yield path, pid
 

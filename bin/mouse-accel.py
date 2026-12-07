@@ -89,14 +89,15 @@ def update_input_lua(text, mode):
 
 def persist_profile(path, mode):
     path = pathlib.Path(path)
-    if path.exists():
+    try:
         st = path.lstat()
+    except FileNotFoundError:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        original = ""
+    else:
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
             raise RuntimeError("refusing to edit non-regular config file")
         original = path.read_text(encoding="utf-8")
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        original = ""
     updated = update_input_lua(original, mode)
     if updated == original:
         return
