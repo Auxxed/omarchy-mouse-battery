@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -249,12 +250,27 @@ class Hs80Tests(unittest.TestCase):
 class FakeLogi:
     """A Lightspeed receiver with one HID++ 2.0 mouse in `slot`."""
 
-    def __init__(self, slot=1, extended=True, onboard=True, offline=False, stale_first=False):
+    def __init__(
+        self,
+        slot=1,
+        extended=True,
+        onboard=True,
+        offline=False,
+        stale_first=False,
+        fail_dpi_write=False,
+        fail_mode_read=False,
+        fail_readback_after_write=False,
+    ):
         self.slot = slot
         self.extended = extended
         self.mode = 1 if onboard else 2
+        self.mode_history = []
         self.offline = offline
         self.stale_first = stale_first
+        self.fail_dpi_write = fail_dpi_write
+        self.fail_mode_read = fail_mode_read
+        self.fail_readback_after_write = fail_readback_after_write
+        self.wrote_dpi = False
         self.dpi = 800
         # Index 0 is the root feature. PRO X 2 has 0x2202 at 9, 0x8100 at 0x0D.
         self.features = {0x2202 if extended else 0x2201: 9, 0x8100: 0x0D}
@@ -291,13 +307,19 @@ class FakeLogi:
                 chunk = self.ranges[page * 13:(page + 1) * 13]
                 out.append(self.reply(packet, [0, 0, page] + list(chunk)))
             elif fn == 5:
-                out.append(self.reply(packet, [0, self.dpi >> 8, self.dpi & 0xFF, 0x03, 0x20, 0, 0, 0, 0, 0x02]))
+                if self.fail_readback_after_write and self.wrote_dpi:
+                    out.append(self.error(packet, 0x05))
+                else:
+                    out.append(self.reply(packet, [0, self.dpi >> 8, self.dpi & 0xFF, 0x03, 0x20, 0, 0, 0, 0, 0x02]))
             elif fn == 6:
                 if self.mode == 1:
                     self.rejected_onboard_write = True
                     out.append(self.error(packet, 0x05))
+                elif self.fail_dpi_write:
+                    out.append(self.error(packet, 0x05))
                 else:
                     self.dpi = (params[1] << 8) | params[2]
+                    self.wrote_dpi = True
                     out.append(self.reply(packet, list(params[:6])))
         elif feature == 9:
             if fn == 1:
@@ -309,9 +331,13 @@ class FakeLogi:
                 out.append(self.reply(packet, list(params[:3])))
         elif feature == 0x0D:
             if fn == 2:
-                out.append(self.reply(packet, [self.mode]))
+                if self.fail_mode_read:
+                    out.append(self.error(packet, 0x05))
+                else:
+                    out.append(self.reply(packet, [self.mode]))
             elif fn == 1:
                 self.mode = params[0]
+                self.mode_history.append(self.mode)
                 out.append(self.reply(packet, [self.mode]))
         return out
 
@@ -426,6 +452,41 @@ class LogiTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIs(data["onboard"], True)
         self.assertEqual(mouse.mode, 1)
+
+    def test_set_restores_onboard_mode_when_dpi_write_fails(self):
+        code, data, mouse = self.run_main({"onboard": True, "fail_dpi_write": True}, ["set", "1200"])
+        self.assertEqual(code, 3)
+        self.assertIsNone(data)
+        self.assertEqual(mouse.mode, 1)
+        self.assertEqual(mouse.mode_history, [2, 1])
+        self.assertEqual(mouse.dpi, 800)
+
+    def test_set_dpi_direct_restores_onboard_mode_on_failure(self):
+        mouse, d = self.fake(onboard=True, fail_dpi_write=True)
+        self.assertFalse(logi.set_dpi(d.fd, 1, 9, True, 0x0D, 1200))
+        self.assertEqual(mouse.mode, 1)
+        self.assertEqual(mouse.mode_history, [2, 1])
+
+    def test_set_preserves_host_mode_when_already_host_and_write_fails(self):
+        code, data, mouse = self.run_main({"onboard": False, "fail_dpi_write": True}, ["set", "1200"])
+        self.assertEqual(code, 3)
+        self.assertIsNone(data)
+        self.assertEqual(mouse.mode, 2)
+        self.assertEqual(mouse.mode_history, [])
+
+    def test_set_refuses_mode_switch_when_current_mode_is_unknown(self):
+        code, data, mouse = self.run_main({"onboard": True, "fail_mode_read": True}, ["set", "1200"])
+        self.assertEqual(code, 3)
+        self.assertIsNone(data)
+        self.assertEqual(mouse.mode, 1)
+        self.assertEqual(mouse.mode_history, [])
+
+    def test_set_restores_onboard_mode_when_readback_fails(self):
+        code, data, mouse = self.run_main({"onboard": True, "fail_readback_after_write": True}, ["set", "1200"])
+        self.assertEqual(code, 3)
+        self.assertIsNone(data)
+        self.assertEqual(mouse.mode, 1)
+        self.assertEqual(mouse.mode_history, [2, 1])
 
     def test_offline_mouse_exits_3(self):
         self.assertEqual(self.run_main({"offline": True}, [])[0], 3)
@@ -622,6 +683,24 @@ class MouseAccel(unittest.TestCase):
             link.symlink_to(cfg)
             with self.assertRaises(RuntimeError):
                 self.mod.persist_profile(link, "flat")
+
+    def test_persist_profile_preserves_permissions_and_defaults_restrictive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = pathlib.Path(tmp) / "input.lua"
+            cfg.write_text('hl.config({\n  input = {\n    accel_profile = "flat",\n  },\n})\n')
+            os.chmod(cfg, 0o600)
+            self.mod.persist_profile(cfg, "adaptive")
+            self.assertEqual(stat.S_IMODE(cfg.lstat().st_mode), 0o600)
+            self.assertIn('accel_profile = "adaptive"', cfg.read_text())
+
+            os.chmod(cfg, 0o640)
+            self.mod.persist_profile(cfg, "flat")
+            self.assertEqual(stat.S_IMODE(cfg.lstat().st_mode), 0o640)
+
+            new_cfg = pathlib.Path(tmp) / "nested" / "input.lua"
+            self.mod.persist_profile(new_cfg, "flat")
+            self.assertEqual(stat.S_IMODE(new_cfg.lstat().st_mode), 0o600)
+            self.assertIn('accel_profile = "flat"', new_cfg.read_text())
 
 
 if __name__ == "__main__":

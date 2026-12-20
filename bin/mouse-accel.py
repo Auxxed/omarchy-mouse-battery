@@ -7,6 +7,7 @@ Usage:
     mouse-accel.py toggle
 """
 
+import errno
 import json
 import os
 import pathlib
@@ -94,20 +95,33 @@ def persist_profile(path, mode):
     except FileNotFoundError:
         path.parent.mkdir(parents=True, exist_ok=True)
         original = ""
+        file_mode = 0o600
     else:
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
             raise RuntimeError("refusing to edit non-regular config file")
-        original = path.read_text(encoding="utf-8")
+        try:
+            rfd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError("refusing to edit non-regular config file") from exc
+            raise
+        with os.fdopen(rfd, "r", encoding="utf-8") as handle:
+            rst = os.fstat(handle.fileno())
+            if not stat.S_ISREG(rst.st_mode) or rst.st_uid != os.geteuid():
+                raise RuntimeError("refusing to edit non-regular config file")
+            file_mode = stat.S_IMODE(rst.st_mode) & 0o777
+            original = handle.read()
     updated = update_input_lua(original, mode)
     if updated == original:
         return
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             fd = -1
             handle.write(updated)
             handle.flush()
+            os.fchmod(handle.fileno(), file_mode)
             os.fsync(handle.fileno())
         os.replace(tmp, path)
     except BaseException:

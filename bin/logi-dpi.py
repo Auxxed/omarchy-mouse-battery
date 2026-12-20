@@ -346,18 +346,38 @@ def set_mode(fd, index, profiles, mode):
     return request(fd, index, profiles, 1, bytes([mode])) is not None
 
 
-def set_dpi(fd, index, feature, extended, profiles, dpi):
+def restore_onboard(fd, index, profiles):
+    try:
+        set_mode(fd, index, profiles, MODE_ONBOARD)
+    except (Offline, OSError):
+        pass
+
+
+def set_dpi(fd, index, feature, extended, profiles, dpi, prev_onboard=None):
     hi, lo = dpi >> 8, dpi & 0xFF
     if not extended:
         return request(fd, index, feature, 3, bytes([0, hi, lo])) is not None
-    if profiles and onboard_mode(fd, index, profiles) is not False:
-        if not set_mode(fd, index, profiles, MODE_HOST):
-            return False
     lod = 0x02
     reply = request(fd, index, feature, 5, b"\x00")
     if reply and len(reply) >= 10:
         lod = reply[9]
-    return request(fd, index, feature, 6, bytes([0, hi, lo, hi, lo, lod])) is not None
+    switched = False
+    if profiles:
+        if prev_onboard is None:
+            prev_onboard = onboard_mode(fd, index, profiles)
+        if prev_onboard is None:
+            return False
+        if prev_onboard:
+            if not set_mode(fd, index, profiles, MODE_HOST):
+                return False
+            switched = True
+    ok = False
+    try:
+        ok = request(fd, index, feature, 6, bytes([0, hi, lo, hi, lo, lod])) is not None
+        return ok
+    finally:
+        if switched and not ok:
+            restore_onboard(fd, index, profiles)
 
 
 def emit(dpi, spans, onboard):
@@ -404,22 +424,34 @@ def main(argv):
         index, feature, extended = found
         spans = dpi_spans(fd, index, feature, extended)
         profiles = feature_index(fd, index, FEATURE_PROFILES)
+        prev_onboard = None
         if action == "set":
             if spans:
                 target = snap(target, spans)
-            if not set_dpi(fd, index, feature, extended, profiles, target):
+            if extended and profiles:
+                prev_onboard = onboard_mode(fd, index, profiles)
+                if prev_onboard is None:
+                    return 3
+            if not set_dpi(fd, index, feature, extended, profiles, target, prev_onboard=prev_onboard):
                 return 3
         elif action == "onboard":
             if not profiles or not set_mode(fd, index, profiles, MODE_ONBOARD):
                 return 3
-        dpi = current_dpi(fd, index, feature, extended)
-        onboard = onboard_mode(fd, index, profiles)
+        try:
+            dpi = current_dpi(fd, index, feature, extended)
+            onboard = onboard_mode(fd, index, profiles)
+        except Offline:
+            if action == "set" and prev_onboard:
+                restore_onboard(fd, index, profiles)
+            raise
+        if dpi is None:
+            if action == "set" and prev_onboard:
+                restore_onboard(fd, index, profiles)
+            return 3
     except Offline:
         return 3
     finally:
         os.close(fd)
-    if dpi is None:
-        return 3
     emit(dpi, spans, onboard)
     return 0
 
