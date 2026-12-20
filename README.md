@@ -61,6 +61,18 @@ each device shows its glyph over its number.
 
 ![Panel](preview.png)
 
+## Install & Remove (Omarchy)
+
+```bash
+omarchy plugin add https://github.com/Auxxed/omarchy-mouse-battery --enable
+```
+
+To remove the plugin:
+
+```bash
+omarchy plugin remove auxxed.mouse-battery
+```
+
 ## Setup
 
 UPower devices need nothing. The HS80 and the Logitech DPI picker read raw
