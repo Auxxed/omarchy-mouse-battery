@@ -46,25 +46,28 @@ def read_upower() -> list[dict]:
     out = []
     for path in devs.stdout.splitlines():
         path = path.strip()
-        if not path or not any(k in path.lower() for k in ("mouse", "headset", "headphone", "gaming", "hidpp", "battery_hid")):
+        if not path:
             continue
         try:
             info = subprocess.run([upower, "-i", path], capture_output=True, text=True, timeout=5, check=False).stdout
         except (OSError, subprocess.TimeoutExpired):
             continue
-        pct_m = re.search(r"percentage:\s*(\d+)%", info)
-        if not pct_m:
+        # The device's own section says what it is. A path does not: a
+        # keyboard is a "hidpp_battery" too, and a mouse that was switched
+        # off turns "unknown" at 0%.
+        kind_m = re.search(r"(?m)^  (mouse|headset|headphones|gaming-input)[ \t]*$", info)
+        pct_m = re.search(r"percentage:\s*(\d+(?:\.\d+)?)%", info)
+        if not kind_m or not pct_m:
             continue
         model_m = re.search(r"model:\s*(.+)", info)
         state_m = re.search(r"state:\s*(.+)", info)
-        low = path.lower()
-        kind = "headset" if ("headset" in low or "headphone" in low) else ("controller" if "gaming" in low else "mouse")
+        kind = {"mouse": "mouse", "gaming-input": "controller"}.get(kind_m.group(1), "headset")
         state = state_m.group(1).strip().lower() if state_m else ""
         out.append({
             "kind": kind,
             "name": model_m.group(1).strip() if model_m else os.path.basename(path),
-            "percent": int(pct_m.group(1)),
-            "charging": state in ("charging", "fully-charged"),
+            "percent": round(float(pct_m.group(1))),
+            "charging": state in ("charging", "fully-charged", "pending-charge"),
             "source": "upower",
         })
     return out

@@ -9,6 +9,7 @@ boundaries the way a hidraw node does, and a fake sysfs tree stands in for
 """
 
 import contextlib
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -16,6 +17,7 @@ import os
 import pathlib
 import socket
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -647,6 +649,43 @@ class HeadsetControlTests(unittest.TestCase):
             hsc.HEADSETCONTROL = old
 
 
+class Cli(unittest.TestCase):
+    """bin/mouse-battery's reading of `upower -i`."""
+
+    MOUSE = ("  native-path:          hidpp_battery_0\n  model:                PRO X 2\n"
+             "  has history:          yes\n  mouse\n    present:             yes\n"
+             "    state:               discharging\n    percentage:          74.5%\n")
+    KEYBOARD = ("  model:                Some Keys\n  keyboard\n    state:               discharging\n"
+                "    percentage:          40%\n")
+    GONE = ("  model:                PRO X 2\n  unknown\n    warning-level:       none\n"
+            "    percentage:          0% (should be ignored)\n")
+    PAD = ("  model:                Pad\n  gaming-input\n    state:               pending-charge\n"
+           "    percentage:          55%\n")
+
+    def read(self, devices):
+        loader = importlib.machinery.SourceFileLoader("mouse_battery_cli", str(BIN / "mouse-battery"))
+        cli = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(cli)
+
+        def run(argv, **_kw):
+            out = "\n".join(devices) if argv[1] == "-e" else devices[argv[2]]
+            return subprocess.CompletedProcess(argv, 0, out, "")
+
+        old_run, old_which = cli.subprocess.run, cli.shutil.which
+        cli.subprocess.run, cli.shutil.which = run, lambda _name: "/usr/bin/upower"
+        try:
+            return cli.read_upower()
+        finally:
+            cli.subprocess.run, cli.shutil.which = old_run, old_which
+
+    def test_kind_and_level_come_from_the_device_section(self):
+        base = "/org/freedesktop/UPower/devices/"
+        out = self.read({base + "battery_hidpp_battery_0": self.MOUSE, base + "battery_hidpp_battery_1": self.KEYBOARD,
+                         base + "battery_hidpp_battery_2": self.GONE, base + "battery_ps_controller": self.PAD})
+        self.assertEqual([(d["kind"], d["name"], d["percent"], d["charging"]) for d in out],
+                         [("mouse", "PRO X 2", 74, False), ("controller", "Pad", 55, True)])
+
+
 class MouseAccel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -657,6 +696,35 @@ class MouseAccel(unittest.TestCase):
         self.assertEqual(self.mod.normalize_mode("FLAT\n"), "flat")
         self.assertEqual(self.mod.normalize_mode("adaptive"), "adaptive")
         self.assertEqual(self.mod.normalize_mode(""), "adaptive")
+
+    def fake_hyprctl(self, answers):
+        """Stand in for subprocess.run: answers by verb, as hyprctl prints
+        them (it exits 0 for a request it does not know)."""
+        calls = []
+
+        def run(argv, **_kw):
+            calls.append(argv[1:])
+            return subprocess.CompletedProcess(argv, 0, answers.get(argv[1], "unknown request\n"), "")
+
+        old = self.mod.subprocess.run
+        self.mod.subprocess.run = run
+        self.addCleanup(setattr, self.mod.subprocess, "run", old)
+        return calls
+
+    def test_apply_live_speaks_lua(self):
+        calls = self.fake_hyprctl({"eval": "ok\n"})
+        self.mod.apply_live("adaptive")
+        self.assertEqual(calls, [["eval", 'hl.config({ input = { accel_profile = "adaptive" } })']])
+
+    def test_apply_live_falls_back_to_keyword(self):
+        calls = self.fake_hyprctl({"keyword": "ok\n"})
+        self.mod.apply_live("flat")
+        self.assertEqual(calls[-1], ["keyword", "input:accel_profile", "flat"])
+
+    def test_apply_live_does_not_believe_an_unknown_request(self):
+        self.fake_hyprctl({})
+        with self.assertRaises(RuntimeError):
+            self.mod.apply_live("flat")
 
     def test_update_input_lua_replaces_existing_line(self):
         src = 'hl.config({\n  input = {\n    kb_options = "compose:caps",\n    accel_profile = "flat",\n  },\n})\n-- accel_profile = "flat"\n'

@@ -59,15 +59,20 @@ def read_current():
 def apply_live(mode):
     if mode not in VALID_MODES:
         raise ValueError("invalid mode")
-    proc = subprocess.run(
-        [HYPRCTL, "keyword", "input:accel_profile", mode],
-        capture_output=True,
-        text=True,
-        timeout=3,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or "hyprctl keyword failed")
+    # A Lua config takes `eval`; the older hyprlang one takes `keyword`.
+    # hyprctl exits 0 for a request it does not know, so only "ok" counts.
+    for request in (["eval", 'hl.config({ input = { accel_profile = "%s" } })' % mode],
+                    ["keyword", "input:accel_profile", mode]):
+        proc = subprocess.run(
+            [HYPRCTL, *request],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip() == "ok":
+            return
+    raise RuntimeError("Hyprland did not take the new acceleration profile")
 
 
 def update_input_lua(text, mode):
