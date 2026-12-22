@@ -518,7 +518,8 @@ BarWidget {
     onLoaded: {
       if (!root) return
       root.injectPanel()
-      Qt.callLater(function() { if (root) root.injectPanel() })
+      // A reload can take the widget apart before this runs.
+      Qt.callLater(function() { if (root && typeof root.injectPanel === "function") root.injectPanel() })
     }
   }
 
